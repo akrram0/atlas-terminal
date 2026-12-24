@@ -2,12 +2,14 @@
 //! Designed with macOS / Apple SF design language, pixel-perfect metric geometry,
 //! and native vector controls.
 
+use std::path::PathBuf;
+
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::prelude::*;
 use gpui::{
     div, point, px, relative, rgb, rgba, AnyElement, ClickEvent, Context, ElementId,
-    FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Rgba,
-    ScrollDelta, ScrollWheelEvent,
+    FontWeight, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, Rgba,
+    ScrollDelta, ScrollWheelEvent, Window,
 };
 
 use crate::config::{
@@ -28,6 +30,66 @@ use crate::motion::Motion;
 use crate::theme::Theme;
 use crate::view::AtlasView;
 use super::controls::{pill_button, segmented_control, stepper, toggle_pill};
+
+fn start_dir_key_is_wsl(key: &str) -> bool {
+    key == "wsl" || key.starts_with("wsl:")
+}
+
+fn start_dir_action_button(
+    id: &'static str,
+    label: &'static str,
+    width: f32,
+    accent: bool,
+    theme: &Theme,
+    on_click: impl Fn(&mut AtlasView, &mut Window, &mut Context<AtlasView>) + 'static,
+    cx: &mut Context<AtlasView>,
+) -> AnyElement {
+    let lum = 0.2126 * theme.elevated_bg.r + 0.7152 * theme.elevated_bg.g + 0.0722 * theme.elevated_bg.b;
+    let dark = lum < 0.45;
+    let bg = if accent {
+        theme.accent
+    } else if dark {
+        rgba(0xFFFFFF10)
+    } else {
+        rgba(0x0000000A)
+    };
+    let fg = if accent {
+        rgb(0xFFFFFF)
+    } else if dark {
+        rgb(0xE2E8F0)
+    } else {
+        rgb(0x334155)
+    };
+    let border = if accent { theme.accent } else { theme.elevated_border };
+    let hover_bg = if accent { bg } else { theme.card_hover };
+
+    div()
+        .id(id)
+        .w(px(width))
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(7.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(12.5))
+        .font_weight(if accent { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.opacity(0.88).bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+            on_click(view, window, cx);
+        }))
+        .child(label)
+        .into_any_element()
+}
 
 impl AtlasView {
     pub fn sync_and_save_settings(&mut self) {
@@ -108,7 +170,136 @@ impl AtlasView {
             _ => crate::updater::UpdateChannel::Stable,
         };
         self.app_settings = loaded;
+        self.start_dir_draft = self
+            .app_settings
+            .profile_start_directory_for_key(&self.start_dir_profile_key)
+            .custom_directory;
+        self.start_dir_editing = false;
+        self.start_dir_select_all = false;
         cx.notify();
+    }
+
+    fn save_custom_start_directory_value(
+        &mut self,
+        profile_key: &str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut entry = self.app_settings.profile_start_directory_for_key(profile_key);
+        entry.mode = "custom".to_string();
+        entry.custom_directory = value.clone();
+        self.app_settings
+            .set_profile_start_directory_for_key(profile_key, entry);
+
+        // An async folder picker may finish after the user selected another
+        // profile to inspect; update its target entry without disturbing the UI
+        // draft belonging to a different profile.
+        if self.start_dir_profile_key == profile_key {
+            self.start_dir_draft = value;
+            self.start_dir_editing = false;
+            self.start_dir_select_all = false;
+            window.focus(&self.settings_focus);
+        }
+        self.sync_and_save_settings();
+        cx.notify();
+    }
+
+    fn commit_start_dir_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = self.start_dir_profile_key.clone();
+        let entry = self.app_settings.profile_start_directory_for_key(&key);
+        let raw = if self.start_dir_editing {
+            self.start_dir_draft.clone()
+        } else {
+            entry.custom_directory
+        };
+        let cleaned = crate::workspace::clean_custom_directory_input(&raw);
+        if !crate::workspace::is_valid_custom_start_directory(
+            &cleaned,
+            start_dir_key_is_wsl(&key),
+        ) {
+            cx.notify();
+            return false;
+        }
+        self.save_custom_start_directory_value(&key, cleaned, window, cx);
+        true
+    }
+
+    fn cancel_start_dir_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_dir_draft = self
+            .app_settings
+            .profile_start_directory_for_key(&self.start_dir_profile_key)
+            .custom_directory;
+        self.start_dir_editing = false;
+        self.start_dir_select_all = false;
+        window.focus(&self.settings_focus);
+        cx.notify();
+    }
+
+    fn handle_start_dir_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ks.key.as_str();
+        let control = ks.modifiers.control && !ks.modifiers.platform;
+
+        match key {
+            "escape" | "esc" => {
+                self.cancel_start_dir_edit(window, cx);
+                return;
+            }
+            "enter" | "return" => {
+                self.commit_start_dir_draft(window, cx);
+                return;
+            }
+            _ => {}
+        }
+
+        if control && key.eq_ignore_ascii_case("v") {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let pasted = text.replace('\r', "").replace('\n', "");
+                if self.start_dir_select_all {
+                    self.start_dir_draft.clear();
+                    self.start_dir_select_all = false;
+                }
+                self.start_dir_draft.push_str(&pasted);
+                cx.notify();
+            }
+            return;
+        }
+        if control && key.eq_ignore_ascii_case("a") {
+            self.start_dir_select_all = true;
+            cx.notify();
+            return;
+        }
+        if key == "backspace" {
+            if self.start_dir_select_all {
+                self.start_dir_draft.clear();
+                self.start_dir_select_all = false;
+            } else {
+                self.start_dir_draft.pop();
+            }
+            cx.notify();
+            return;
+        }
+
+        if !control && !ks.modifiers.alt && !ks.modifiers.platform {
+            let raw_typed = if key == "space" {
+                " ".to_string()
+            } else if let Some(text) = ks.key_char.as_deref() {
+                text.chars().filter(|c| !c.is_control()).collect()
+            } else if ks.key.chars().count() == 1 {
+                ks.key.clone()
+            } else {
+                String::new()
+            };
+            let typed = crate::keymap::adjust_for_caps_lock(&raw_typed, ks.modifiers.shift);
+            if !typed.is_empty() {
+                if self.start_dir_select_all {
+                    self.start_dir_draft.clear();
+                    self.start_dir_select_all = false;
+                }
+                self.start_dir_draft.push_str(&typed);
+                cx.notify();
+            }
+        }
     }
 
     pub fn settings_page(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1666,22 +1857,593 @@ impl AtlasView {
             cx,
         );
 
-        let start_dir_options = vec![
-            ("home".to_string(), "Home (~)".to_string()),
-            ("current".to_string(), "Current Working Dir".to_string()),
+        // Build the profiles available to launch. Each entry is keyed by its
+        // canonical serialized Profile id and owns an independent directory entry.
+        let mut start_profile_options: Vec<(String, String, &'static str)> = Vec::new();
+        for s in &self.user_profile.shells {
+            let prof = crate::session::Profile::from_name(&s.id);
+            let icon = match s.id.as_str() {
+                "pwsh" | "powershell" => icons::POWERSHELL,
+                "cmd" => icons::CMD,
+                "gitbash" => icons::GIT,
+                _ => icons::TERMINAL,
+            };
+            let key = prof.to_serialized_id();
+            if !start_profile_options.iter().any(|(k, _, _)| k == &key) {
+                start_profile_options.push((key, s.title.clone(), icon));
+            }
+        }
+        if start_profile_options.is_empty() {
+            start_profile_options.push((
+                "powershell".to_string(),
+                "PowerShell".to_string(),
+                icons::POWERSHELL,
+            ));
+            start_profile_options.push(("cmd".to_string(), "CMD".to_string(), icons::CMD));
+        }
+        if !self.user_profile.wsl_distros.is_empty() {
+            start_profile_options.push((
+                "wsl".to_string(),
+                "WSL (Default)".to_string(),
+                icons::LINUX,
+            ));
+        }
+        for d in &self.user_profile.wsl_distros {
+            let key = format!("wsl:{}", d.name);
+            if !start_profile_options.iter().any(|(k, _, _)| k == &key) {
+                start_profile_options.push((
+                    key,
+                    format!("{} (WSL)", d.title),
+                    crate::wsl::icon_for_name(&d.name),
+                ));
+            }
+        }
+        for t in &self.user_profile.tools {
+            let prof = match t.name.as_str() {
+                "agy" | "antigravity" => crate::session::Profile::Antigravity,
+                "opencode" => crate::session::Profile::OpenCode,
+                "claude" => crate::session::Profile::Claude,
+                _ => crate::session::Profile::CustomTool {
+                    name: t.title.clone(),
+                    path: t.path.clone(),
+                },
+            };
+            let icon = match t.name.as_str() {
+                "agy" | "antigravity" => icons::ANTIGRAVITY_MARK,
+                "opencode" => icons::OPENCODE_MARK,
+                "claude" => icons::CLAUDE_MARK,
+                "lazygit" => icons::GIT,
+                _ => icons::TERMINAL,
+            };
+            let key = prof.to_serialized_id();
+            if !start_profile_options.iter().any(|(k, _, _)| k == &key) {
+                start_profile_options.push((key, t.title.clone(), icon));
+            }
+        }
+
+        let selected_start_key = if start_profile_options
+            .iter()
+            .any(|(k, _, _)| k == &self.start_dir_profile_key)
+        {
+            self.start_dir_profile_key.clone()
+        } else {
+            let default_key = self.get_default_profile().to_serialized_id();
+            if start_profile_options.iter().any(|(k, _, _)| k == &default_key) {
+                default_key
+            } else {
+                start_profile_options
+                    .first()
+                    .map(|(k, _, _)| k.clone())
+                    .unwrap_or_else(|| "powershell".to_string())
+            }
+        };
+        let selected_start_title = start_profile_options
+            .iter()
+            .find(|(k, _, _)| k == &selected_start_key)
+            .map(|(_, title, _)| title.clone())
+            .unwrap_or_else(|| selected_start_key.clone());
+        let selected_start_is_wsl = start_dir_key_is_wsl(&selected_start_key);
+        let selected_start_entry = self
+            .app_settings
+            .profile_start_directory_for_key(&selected_start_key);
+
+        let mut profile_pills = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(6.0));
+        for (idx, (key, label, icon)) in start_profile_options.iter().enumerate() {
+            let is_selected = key == &selected_start_key;
+            let key_for_click = key.clone();
+            let pill_bg = if is_selected {
+                Rgba { a: 0.18, ..theme.accent }
+            } else if is_dark {
+                rgba(0xFFFFFF0C)
+            } else {
+                rgba(0x00000008)
+            };
+            let pill_fg = if is_selected {
+                theme.accent
+            } else {
+                sc_label
+            };
+            let pill_border = if is_selected {
+                theme.accent
+            } else {
+                theme.elevated_border
+            };
+            let pill_hover_border = theme.accent;
+            profile_pills = profile_pills.child(
+                div()
+                    .id(ElementId::named_usize("start-dir-profile-pill", idx))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(pill_border)
+                    .bg(pill_bg)
+                    .text_color(pill_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(pill_hover_border))
+                    .child(icons::icon(icon).size(px(13.5)))
+                    .child(div().text_size(px(12.0)).child(label.clone()))
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
+                        let entry = view
+                            .app_settings
+                            .profile_start_directory_for_key(&key_for_click);
+                        view.start_dir_profile_key = key_for_click.clone();
+                        view.start_dir_draft = entry.custom_directory;
+                        view.start_dir_editing = false;
+                        view.start_dir_select_all = false;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let start_dir_mode_options = [
+            ("home".to_string(), "Home".to_string()),
+            ("current".to_string(), "Current Dir".to_string()),
+            ("custom".to_string(), "Custom Folder".to_string()),
         ];
-        let start_dir_ctrl = segmented_control(
-            "start-dir-ctrl",
-            start_dir_options,
-            &self.app_settings.start_directory,
-            theme,
-            |dir, view, cx| {
-                view.app_settings.start_directory = dir;
-                view.sync_and_save_settings();
-                cx.notify();
-            },
-            cx,
-        );
+        let mut mode_container = div()
+            .flex()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .p(px(3.0))
+            .gap(px(3.0))
+            .rounded(px(8.0))
+            .bg(if is_dark { rgba(0xFFFFFF0F) } else { rgba(0x0000000A) })
+            .border_1()
+            .border_color(if is_dark { rgba(0xFFFFFF14) } else { rgba(0x00000012) });
+        for (idx, (mode_val, label)) in start_dir_mode_options.into_iter().enumerate() {
+            let is_selected = selected_start_entry.mode == mode_val;
+            let target_key = selected_start_key.clone();
+            let sel_bg = if is_selected {
+                if is_dark { rgba(0xFFFFFF26) } else { rgb(0xFFFFFF) }
+            } else {
+                rgba(0x00000000)
+            };
+            let sel_fg = if is_selected {
+                if is_dark { rgb(0xFFFFFF) } else { rgb(0x0F172A) }
+            } else if is_dark {
+                rgb(0x94A3B8)
+            } else {
+                rgb(0x64748B)
+            };
+            mode_container = mode_container.child(
+                div()
+                    .id(ElementId::named_usize("start-dir-mode-option", idx))
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .bg(sel_bg)
+                    .text_color(sel_fg)
+                    .text_size(px(12.5))
+                    .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(0.86))
+                    .child(label)
+                    .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
+                        view.start_dir_profile_key = target_key.clone();
+                        let mut entry = view
+                            .app_settings
+                            .profile_start_directory_for_key(&target_key);
+                        entry.mode = mode_val.clone();
+                        view.start_dir_draft = entry.custom_directory.clone();
+                        view.app_settings
+                            .set_profile_start_directory_for_key(&target_key, entry);
+                        view.start_dir_editing = false;
+                        view.start_dir_select_all = false;
+                        view.sync_and_save_settings();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let per_profile_dir_section = div()
+            .px(px(20.0))
+            .py(px(16.0))
+            .border_b_1()
+            .border_color(theme.hairline)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(sc_label)
+                                    .child("Per-Profile Startup Directory"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(sc_desc)
+                                    .child("Each profile below has its own independent setting; changing one never affects the others."),
+                            ),
+                    )
+                    .child(mode_container),
+            )
+            .child(profile_pills)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .text_color(sc_desc)
+                    .child("Editing profile:")
+                    .child(
+                        div()
+                            .text_color(theme.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(selected_start_title.clone()),
+                    ),
+            );
+
+        let custom_dir_editor = if selected_start_entry.mode == "custom" {
+            let shown_value = if self.start_dir_editing {
+                self.start_dir_draft.clone()
+            } else {
+                selected_start_entry.custom_directory.clone()
+            };
+            let shown_cleaned = crate::workspace::clean_custom_directory_input(&shown_value);
+            let path_is_valid = crate::workspace::is_valid_custom_start_directory(
+                &shown_cleaned,
+                selected_start_is_wsl,
+            );
+            let is_linux_syntax = selected_start_is_wsl
+                && (shown_cleaned.starts_with('/') || shown_cleaned.starts_with('~'));
+            let is_dark_field = is_dark;
+
+            let mut field_text = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .px(px(2.0));
+            if !shown_value.is_empty() {
+                field_text = field_text
+                    .bg(if self.start_dir_editing && self.start_dir_select_all {
+                        Rgba { a: 0.28, ..theme.accent }
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if is_dark_field { rgb(0xF8FAFC) } else { rgb(0x0F172A) })
+                    .child(shown_value.clone());
+            } else {
+                field_text = field_text
+                    .text_color(if is_dark_field { rgba(0x94A3B899) } else { rgba(0x64748B99) })
+                    .child(if selected_start_is_wsl {
+                        "Click to type a WSL path, e.g. ~/projects or /home/user/code"
+                    } else {
+                        "Click to type a folder path, e.g. C:\\Projects"
+                    });
+            }
+
+            let field_profile_key = selected_start_key.clone();
+            let mut field = div()
+                .id("start-dir-custom-input")
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(36.0))
+                .px(px(10.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .rounded(px(8.0))
+                .bg(if is_dark_field { rgba(0xFFFFFF0D) } else { rgba(0x00000008) })
+                .border_1()
+                .border_color(if !shown_cleaned.is_empty() && !path_is_valid {
+                    rgb(0xEF4444)
+                } else if self.start_dir_editing {
+                    theme.accent
+                } else {
+                    theme.elevated_border
+                })
+                .text_size(px(13.0))
+                .cursor_text()
+                .track_focus(&self.start_dir_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.start_dir_profile_key = field_profile_key.clone();
+                        if !view.start_dir_editing {
+                            view.start_dir_draft = view
+                                .app_settings
+                                .profile_start_directory_for_key(&field_profile_key)
+                                .custom_directory;
+                            view.start_dir_editing = true;
+                        }
+                        view.start_dir_select_all = false;
+                        window.focus(&view.start_dir_focus);
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    view.handle_start_dir_key(&event.keystroke, window, cx);
+                }))
+                .child(field_text);
+            if self.start_dir_editing {
+                field = field.child(div().w(px(2.0)).h(px(19.0)).rounded_full().bg(theme.accent));
+            }
+
+            let status_color = if path_is_valid {
+                if is_dark_field { rgb(0x4ADE80) } else { rgb(0x15803D) }
+            } else {
+                if is_dark_field { rgb(0xFBBF24) } else { rgb(0xB45309) }
+            };
+            let status_text = if self.start_dir_editing {
+                if path_is_valid && is_linux_syntax {
+                    "WSL path format OK — saved only for this profile (Enter to apply)".to_string()
+                } else if path_is_valid {
+                    "Folder found — Enter saves for this profile only, Esc cancels".to_string()
+                } else {
+                    "Path not found yet — enter an existing folder or click Browse".to_string()
+                }
+            } else if path_is_valid && selected_start_is_wsl {
+                let target = crate::workspace::wsl_custom_cd(&shown_cleaned).unwrap_or_default();
+                format!("Saved for {}: WSL directory {}", selected_start_title, target)
+            } else if path_is_valid {
+                let resolved = crate::workspace::expand_custom_directory_path(&shown_cleaned);
+                format!("Saved for {}: {}", selected_start_title, resolved.display())
+            } else {
+                "No valid custom folder saved for this profile yet.".to_string()
+            };
+
+            let browse_profile_key = selected_start_key.clone();
+            let browse_is_wsl = selected_start_is_wsl;
+            let browse_title = format!("Select Startup Folder — {selected_start_title}");
+            let browse_btn = start_dir_action_button(
+                "start-dir-browse",
+                if self.start_dir_picker_open { "Opening…" } else { "Browse…" },
+                84.0,
+                false,
+                theme,
+                move |view, window, cx| {
+                    // Run rfd on a worker thread; never open a nested native modal loop
+                    // inside a GPUI click borrow. Do not use set_parent on GPUI's Window.
+                    if view.start_dir_picker_open {
+                        return;
+                    }
+                    let entry = view
+                        .app_settings
+                        .profile_start_directory_for_key(&browse_profile_key);
+                    let draft_value = if view.start_dir_profile_key == browse_profile_key
+                        && view.start_dir_editing
+                    {
+                        view.start_dir_draft.clone()
+                    } else {
+                        entry.custom_directory
+                    };
+                    let draft_cleaned = crate::workspace::clean_custom_directory_input(&draft_value);
+                    let seed = crate::workspace::expand_custom_directory_path(&draft_cleaned);
+                    let seed_is_usable = seed.is_dir()
+                        && (!browse_is_wsl
+                            || (!draft_cleaned.starts_with('~')
+                                && !draft_cleaned.starts_with('/')));
+                    let initial = if seed_is_usable {
+                        seed
+                    } else if browse_is_wsl {
+                        let distro = browse_profile_key
+                            .strip_prefix("wsl:")
+                            .map(str::to_string)
+                            .or_else(|| {
+                                crate::wsl::default_distro().map(|d| d.name.clone())
+                            });
+                        if let Some(name) = distro {
+                            PathBuf::from(format!(r"\\wsl.localhost\{name}"))
+                        } else {
+                            crate::workspace::home_dir()
+                                .unwrap_or_else(|| PathBuf::from(r"C:\"))
+                        }
+                    } else {
+                        crate::workspace::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\"))
+                    };
+
+                    let dialog = rfd::FileDialog::new()
+                        .set_title(&browse_title)
+                        .set_directory(initial);
+                    view.start_dir_picker_open = true;
+                    cx.notify();
+                    let target_key = browse_profile_key.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let picked = smol::unblock(move || dialog.pick_folder()).await;
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            view.start_dir_picker_open = false;
+                            if let Some(folder) = picked {
+                                let raw = folder.to_string_lossy().to_string();
+                                let value = if browse_is_wsl {
+                                    crate::workspace::wsl_custom_cd(&raw).unwrap_or(raw)
+                                } else {
+                                    raw
+                                };
+                                view.save_custom_start_directory_value(
+                                    &target_key, value, window, cx,
+                                );
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                },
+                cx,
+            );
+            let current_profile_key = selected_start_key.clone();
+            let current_profile_is_wsl = selected_start_is_wsl;
+            let current_dir_btn = start_dir_action_button(
+                "start-dir-use-current",
+                "Current Tab",
+                104.0,
+                false,
+                theme,
+                move |view, window, cx| {
+                    let active_wsl_path = if current_profile_is_wsl {
+                        view.active_pane().and_then(|pane| {
+                            if crate::workspace::is_wsl_profile(&pane.profile) {
+                                crate::workspace::title_path(&pane.title)
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(path) = active_wsl_path {
+                        view.save_custom_start_directory_value(
+                            &current_profile_key,
+                            path,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let active_cwd = view.active_pane().and_then(|pane| {
+                        let live = pane.session.borrow().pid.and_then(crate::cwd::process_cwd);
+                        crate::workspace::sanitize_working_dir(live.or_else(|| pane.cwd.clone()))
+                    });
+                    if let Some(dir) = active_cwd {
+                        view.save_custom_start_directory_value(
+                            &current_profile_key,
+                            dir.to_string_lossy().to_string(),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        view.show_update_toast(
+                            "No active terminal directory available".to_string(),
+                            false,
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            );
+            let save_profile_key = selected_start_key.clone();
+            let save_btn = start_dir_action_button(
+                "start-dir-save",
+                "Save",
+                64.0,
+                true,
+                theme,
+                move |view, window, cx| {
+                    view.start_dir_profile_key = save_profile_key.clone();
+                    view.commit_start_dir_draft(window, cx);
+                },
+                cx,
+            );
+
+            Some(
+                div()
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(sc_label)
+                                    .child(format!("Custom Startup Folder — {selected_start_title}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(sc_desc)
+                                    .child(if selected_start_is_wsl {
+                                        "Independent to this WSL profile. Enter a Linux path (~/... or /home/...) or choose a folder via Browse; saved paths are passed to wsl.exe --cd."
+                                    } else {
+                                        "Independent to this profile only. Supports Windows paths and ~ (user home). Applies to new tabs, shell restart, and clean startup for this profile."
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(relative(1.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(field),
+                    )
+                    .child(
+                        div()
+                            .w(relative(1.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            )
+                            .child(browse_btn)
+                            .child(current_dir_btn)
+                            .child(save_btn),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let confirm_close_ctrl = toggle_pill(
             340,
@@ -1938,7 +2700,8 @@ impl AtlasView {
                 card()
                     .child(section_header("STARTUP & WORKSPACE"))
                     .child(setting_row("Startup Mode", Some("Restore previous workspace state or open clean tab"), startup_ctrl, false))
-                    .child(setting_row("Initial Directory", Some("Starting working location for new shells"), start_dir_ctrl, false))
+                    .child(per_profile_dir_section)
+                    .children(custom_dir_editor)
                     .child(setting_row("Startup Fastfetch Banner", Some("Display zero-latency hardware specs card automatically when opening the terminal"), startup_banner_ctrl, true)),
             )
             .child(
@@ -3415,7 +4178,7 @@ impl AtlasView {
                 ("Split Window Gaps", "Window & Splits", SettingsTab::Window, "Spacing between split terminal panes"),
                 ("Default Code Editor", "Window & Splits", SettingsTab::Window, "Application launched on Ctrl+Click file paths"),
                 ("Default Shell", "General", SettingsTab::General, "PowerShell, WSL, or CMD startup profile"),
-                ("Initial Directory", "General", SettingsTab::General, "Starting directory for freshly opened shells"),
+                ("Per-Profile Startup Directory", "General", SettingsTab::General, "Independent startup folder per shell, WSL distro, or tool profile (no shared folder)"),
                 ("Startup Fastfetch Banner", "General", SettingsTab::General, "Hardware specs card automatically displayed on startup"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
                 ("Notify on Long Commands", "General", SettingsTab::General, "Trigger notification island when a background task finishes"),
@@ -3802,6 +4565,16 @@ impl AtlasView {
                     }
                 }
                 if event.keystroke.key == "escape" {
+                    if view.start_dir_editing {
+                        view.start_dir_draft = view
+                            .app_settings
+                            .profile_start_directory_for_key(&view.start_dir_profile_key)
+                            .custom_directory;
+                        view.start_dir_editing = false;
+                        view.start_dir_select_all = false;
+                        cx.notify();
+                        return;
+                    }
                     view.settings_open = false;
                     view.settings_search_query.clear();
                     view.settings_search_active = false;

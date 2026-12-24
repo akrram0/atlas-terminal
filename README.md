@@ -95,6 +95,7 @@ Atlas Terminal can be customized through the graphical **Settings page (`Ctrl+,`
 
 ### Common Settings
 - **Default Shell**: `powershell`, `wsl`, `cmd`, `gitbash`, or a custom binary path.
+- **Per-Profile Startup Directory**: In **Settings → General → Per-Profile Startup Directory**, select a specific shell, WSL distro, or CLI profile and choose **Home**, **Current Dir**, or **Custom Folder**. Each profile stores its own `profile_start_directories` entry—changing PowerShell never changes CMD, another WSL distro, or WSL itself. For WSL, **Home** starts in the Linux user's `$HOME` (via a login shell, not Windows `%USERPROFILE%`), while **Custom Folder** accepts Linux paths (such as `~/projects` or `/home/user/code`) or a Windows folder converted to its `/mnt/...` path. Settings apply to new tabs, shell restart, and clean startup; explicit CLI folder arguments and **Restore Session** still take precedence. Split panes continue to inherit the active pane's directory.
 - **Typography**: Set custom monospace font family, font size, line height, and cursor shape (Beam, Block, Underline).
 - **Appearance**: Acrylic glass blur, background opacity (0.0 to 1.0), and tab bar position (`top`, `sidebar`, `borderless`).
 - **Scrollbar**: Set scrollbar visibility mode (`always`, `auto`, `hidden`).
