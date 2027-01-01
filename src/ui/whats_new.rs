@@ -34,7 +34,7 @@ pub struct ReleaseHighlight {
 pub const CURRENT_RELEASE: ReleaseHighlight = ReleaseHighlight {
     version: "0.2.52",
     codename: "PSReadLine Chords, WSL Completion, Glass Surfaces & Profile Imports",
-    date: "December 2026",
+    date: "January 2027",
     highlights: &[
         FeatureHighlight {
             category: "Keyboard & Shell Input",
@@ -54,8 +54,8 @@ pub const CURRENT_RELEASE: ReleaseHighlight = ReleaseHighlight {
             category: "UI & Glassmorphism",
             icon: icons::SUN,
             title: "Translucent Elevated Cards & Overlays",
-            description: "Settings cards, What's New panels, active tab pills, and floating menus now scale smoothly above the window's acrylic opacity instead of rendering as solid opaque blocks (Issue #14).",
-            badge: Some("Issue #14 Fixed"),
+            description: "Menus, cards, What's New panels, and active tab pills now scale smoothly above the window's acrylic opacity instead of rendering as solid opaque blocks. Remaining sidebar, settings frame, and updater surfaces are tracked in follow-up Issue #18 (Issue #14).",
+            badge: Some("Issue #14 (Menus & Cards)"),
         },
         FeatureHighlight {
             category: "UI & Menus",
