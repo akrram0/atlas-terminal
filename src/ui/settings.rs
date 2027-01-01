@@ -2796,7 +2796,11 @@ impl AtlasView {
                     .child(section_header("SOFTWARE UPDATES"))
                     .child(setting_row(
                         "Installed Version",
-                        Some("Currently running Atlas Terminal build"),
+                        Some(if crate::updater::is_preview_build() {
+                            "Currently running an Atlas Terminal preview build"
+                        } else {
+                            "Official stable release build"
+                        }),
                         div()
                             .h(px(28.0))
                             .px(px(10.0))
@@ -2808,7 +2812,11 @@ impl AtlasView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.accent)
-                            .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .child(format!(
+                                "v{} ({})",
+                                env!("CARGO_PKG_VERSION"),
+                                crate::updater::build_channel_label()
+                            ))
                             .into_any_element(),
                         false,
                     ))

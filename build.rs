@@ -17,6 +17,9 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/atlas.rc");
     println!("cargo:rerun-if-changed=assets/atlas.ico");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF");
+    println!("cargo:rerun-if-env-changed=ATLAS_RELEASE_CHANNEL");
 
     let commit = std::env::var("GITHUB_SHA")
         .ok()
@@ -38,7 +41,24 @@ fn main() {
                 } else { None })
         })
         .unwrap_or_default();
-    println!("cargo:rustc-env=ATLAS_BUILD_COMMIT={commit}");
+
+    // Stable tag builds must not embed `ATLAS_BUILD_COMMIT`, otherwise the app
+    // self-identifies as a preview/demo build and defaults to the preview
+    // update channel. Preview builds (branches/main/local) keep their commit.
+    let is_stable_release = std::env::var("ATLAS_RELEASE_CHANNEL")
+        .map(|v| v.eq_ignore_ascii_case("stable"))
+        .unwrap_or_else(|_| {
+            std::env::var("GITHUB_REF")
+                .map(|r| r.starts_with("refs/tags/v"))
+                .unwrap_or(false)
+        });
+    if is_stable_release {
+        println!("cargo:rustc-env=ATLAS_BUILD_COMMIT=");
+        println!("cargo:rustc-env=ATLAS_RELEASE_CHANNEL=stable");
+    } else {
+        println!("cargo:rustc-env=ATLAS_BUILD_COMMIT={commit}");
+        println!("cargo:rustc-env=ATLAS_RELEASE_CHANNEL=preview");
+    }
 
     if Path::new(".git/HEAD").exists() {
         println!("cargo:rerun-if-changed=.git/HEAD");

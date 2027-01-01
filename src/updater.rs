@@ -16,6 +16,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
+/// Compile-time commit embedded by `build.rs` for rolling preview builds.
+///
+/// Official stable tag builds emit an empty value (see `build.rs`), so they
+/// never self-identify as preview/demo builds.
+pub fn build_commit() -> Option<&'static str> {
+    match option_env!("ATLAS_BUILD_COMMIT") {
+        Some(commit) if !commit.is_empty() => Some(commit),
+        _ => None,
+    }
+}
+
+/// `true` for rolling preview builds (branch/main/local builds) and `false`
+/// for official stable release tag builds.
+pub fn is_preview_build() -> bool {
+    build_commit().is_some()
+}
+
+/// Short channel label for the running build.
+pub fn build_channel_label() -> &'static str {
+    if is_preview_build() { "Preview" } else { "Stable" }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
@@ -25,7 +47,7 @@ pub enum UpdateChannel {
 
 impl Default for UpdateChannel {
     fn default() -> Self {
-        if option_env!("ATLAS_BUILD_COMMIT").is_some() {
+        if is_preview_build() {
             Self::Preview
         } else {
             Self::Stable

@@ -251,7 +251,7 @@ impl AtlasView {
         cx.notify();
 
         let current_version = env!("CARGO_PKG_VERSION").to_string();
-        let current_commit = option_env!("ATLAS_BUILD_COMMIT").unwrap_or("").to_string();
+        let current_commit = updater::build_commit().unwrap_or("").to_string();
         let etag = if is_manual {
             None
         } else {

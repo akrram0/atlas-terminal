@@ -409,6 +409,10 @@ pub struct AppSettingsFile {
     pub update_check_interval_mins: u32,
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
+    /// One-time migration marker: stable builds released before the build-identity
+    /// fix defaulted to the preview channel because every build embedded a commit.
+    #[serde(default)]
+    pub update_channel_migrated: bool,
     #[serde(default = "default_window_width")]
     pub window_width: f32,
     #[serde(default = "default_window_height")]
@@ -514,7 +518,7 @@ fn default_interval_mins() -> u32 {
     60
 }
 fn default_update_channel() -> String {
-    if option_env!("ATLAS_BUILD_COMMIT").is_some() {
+    if crate::updater::is_preview_build() {
         "preview".to_string()
     } else {
         "stable".to_string()
@@ -590,6 +594,7 @@ impl Default for AppSettingsFile {
             auto_check_updates: default_auto_check(),
             update_check_interval_mins: default_interval_mins(),
             update_channel: default_update_channel(),
+            update_channel_migrated: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
             scroll_speed: default_scroll_speed(),
@@ -689,6 +694,22 @@ fn normalize_profile_start_mode(mode: &mut String) {
     };
 }
 
+/// One-time migration for settings written by stable builds that defaulted to
+/// the preview channel. Preview builds keep their existing channel; stable
+/// builds reset only an implicit legacy `preview` default back to `stable`.
+pub fn migrate_update_channel(s: &mut AppSettingsFile, is_preview_build: bool) -> bool {
+    if s.update_channel_migrated {
+        return false;
+    }
+    s.update_channel_migrated = true;
+    if !is_preview_build && s.update_channel.eq_ignore_ascii_case("preview") {
+        s.update_channel = "stable".to_string();
+        s.etag = None;
+        s.last_check_time = None;
+    }
+    true
+}
+
 pub fn load_app_settings() -> AppSettingsFile {
     let base = crate::user_data_dir();
     let settings_path = base.join("settings.json");
@@ -700,6 +721,9 @@ pub fn load_app_settings() -> AppSettingsFile {
     if let Ok(content) = content {
         if let Ok(mut s) = serde_json::from_str::<AppSettingsFile>(&content) {
             let mut needs_save = s.normalize_start_directory();
+            if migrate_update_channel(&mut s, crate::updater::is_preview_build()) {
+                needs_save = true;
+            }
             if s.theme_dark.is_empty() {
                 s.theme_dark = default_theme_dark();
             }
@@ -1073,5 +1097,25 @@ mod tests {
         assert!(!loaded.normalize_start_directory());
         assert!(loaded.ghost_suggestions);
         assert!(!loaded.ghost_accept_with_tab);
+    }
+
+    #[test]
+    fn test_legacy_preview_channel_migrates_once_on_stable_builds() {
+        let mut legacy_json = serde_json::to_value(AppSettingsFile::default()).unwrap();
+        legacy_json["update_channel"] = serde_json::Value::String("preview".to_string());
+        legacy_json.as_object_mut().unwrap().remove("update_channel_migrated");
+        let mut stable: AppSettingsFile = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert!(migrate_update_channel(&mut stable, false));
+        assert_eq!(stable.update_channel, "stable");
+        assert!(stable.update_channel_migrated);
+        // A later explicit opt-in to preview is preserved.
+        stable.update_channel = "preview".to_string();
+        assert!(!migrate_update_channel(&mut stable, false));
+        assert_eq!(stable.update_channel, "preview");
+
+        // Preview builds keep the preview channel.
+        let mut preview: AppSettingsFile = serde_json::from_value(legacy_json).unwrap();
+        assert!(migrate_update_channel(&mut preview, true));
+        assert_eq!(preview.update_channel, "preview");
     }
 }

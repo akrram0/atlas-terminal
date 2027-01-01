@@ -32,10 +32,17 @@ pub struct ReleaseHighlight {
 }
 
 pub const CURRENT_RELEASE: ReleaseHighlight = ReleaseHighlight {
-    version: "0.2.52",
-    codename: "PSReadLine Chords, WSL Completion, Glass Surfaces & Profile Imports",
+    version: "0.2.53",
+    codename: "Official Stable Build Identity & Channel Defaults",
     date: "January 2027",
     highlights: &[
+        FeatureHighlight {
+            category: "Updates & Release Identity",
+            icon: icons::SPARKLE,
+            title: "Official Stable Build Identity",
+            description: "Official tag builds now identify as Stable inside the app: atlas version reports (stable release), Settings shows the Stable badge, and fresh installs default to the Stable update channel instead of Preview. Legacy stable configs with an implicit Preview default migrate once.",
+            badge: Some("Stable Release"),
+        },
         FeatureHighlight {
             category: "Keyboard & Shell Input",
             icon: icons::KEYBOARD,
@@ -669,7 +676,7 @@ mod tests {
     #[test]
     fn test_current_release_metadata_valid() {
         let release = latest_release();
-        assert_eq!(release.version, "0.2.52");
+        assert_eq!(release.version, "0.2.53");
         assert!(!release.codename.is_empty());
         assert!(!release.date.is_empty());
         assert!(release.highlights.len() >= 4);

@@ -7,7 +7,7 @@ pub fn run() {
     let default_shell = crate::config::load_app_settings().default_shell;
     let shell_name = if default_shell.is_empty() { "Windows PowerShell".to_string() } else { default_shell };
 
-    let release_label = if let Some(commit) = option_env!("ATLAS_BUILD_COMMIT") {
+    let release_label = if let Some(commit) = crate::updater::build_commit() {
         let short = if commit.len() >= 7 { &commit[..7] } else { commit };
         format!("(preview build {short})")
     } else {
