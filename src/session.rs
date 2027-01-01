@@ -107,6 +107,8 @@ pub enum Profile {
     Antigravity,
     /// Custom tool session.
     CustomTool { name: String, path: String },
+    /// Manually configured or imported profile (e.g. from Windows Terminal).
+    Custom(crate::discovery::CustomProfile),
 }
 
 impl Profile {
@@ -121,6 +123,7 @@ impl Profile {
             Profile::Claude => "claude",
             Profile::Antigravity => "antigravity",
             Profile::CustomTool { .. } => "tool",
+            Profile::Custom(_) => "custom",
         }
     }
 
@@ -136,6 +139,7 @@ impl Profile {
             Profile::Claude => "claude".to_string(),
             Profile::Antigravity => "antigravity".to_string(),
             Profile::CustomTool { name, .. } => format!("tool:{name}"),
+            Profile::Custom(cp) => format!("custom:{}", cp.id),
         }
     }
 
@@ -338,6 +342,48 @@ pub fn trim_working_set() {
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
 
+/// Linux-side startup location for a WSL session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WslStartDir {
+    /// The Linux user's `$HOME` (never Windows `%USERPROFILE%` or `/mnt/c/...`).
+    Home,
+    /// A Linux path (including `/mnt/...`) or a `~/...` shorthand.
+    Directory(String),
+}
+
+/// Build extra `wsl.exe` argv entries for a WSL start directory.
+/// Passes `~/...` suffixes as positional `$1`, never interpolated into `sh -c`.
+pub fn wsl_launch_args(start: &WslStartDir) -> Vec<String> {
+    let home_script = r#"cd "$HOME" || cd /; exec "${SHELL:-/bin/sh}" -l"#.to_string();
+    match start {
+        WslStartDir::Home => vec![
+            "--cd".into(),
+            "/".into(),
+            "-e".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            home_script,
+        ],
+        WslStartDir::Directory(path) if path == "~" => wsl_launch_args(&WslStartDir::Home),
+        WslStartDir::Directory(path) => {
+            if let Some(rest) = path.strip_prefix("~/") {
+                vec![
+                    "--cd".into(),
+                    "/".into(),
+                    "-e".into(),
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    r#"cd "$HOME/$1" 2>/dev/null || cd "$HOME"; exec "${SHELL:-/bin/sh}" -l"#.into(),
+                    "atlas-wsl-start".into(),
+                    rest.to_string(),
+                ]
+            } else {
+                vec!["--cd".into(), path.clone()]
+            }
+        }
+    }
+}
+
 pub struct Session {
     pub term: Term<EventProxy>,
     pub parser: Processor,
@@ -391,6 +437,7 @@ impl Session {
         cwd: Option<PathBuf>,
         profile: Profile,
         scrollback_lines: usize,
+        wsl_cd: Option<WslStartDir>,
     ) -> anyhow::Result<(Session, Receiver<SessionMsg>)> {
         let pty_system = native_pty_system();
         let pixel_width = (cols as f32 * 8.0).round() as u16;
@@ -417,6 +464,25 @@ impl Session {
             agy_path = crate::discovery::find_tool_in_system("agy")
                 .or_else(|| crate::discovery::find_tool_in_system("antigravity"));
         }
+
+        // Prefer explicit Linux-side WSL start directories over the Windows cwd
+        // of wsl.exe. Linux `~` values use the `$HOME` wrapper built above.
+        let effective_wsl_cd = if matches!(profile, Profile::Wsl | Profile::WslDistro(_)) {
+            wsl_cd.or_else(|| {
+                cwd.as_ref().and_then(|dir| {
+                    let s = dir.to_string_lossy().replace('\\', "/");
+                    if s == "~" {
+                        Some(WslStartDir::Home)
+                    } else if s.starts_with('/') || s.starts_with("~/") {
+                        Some(WslStartDir::Directory(s))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
 
         let candidates_vec: Vec<String> = match &profile {
             Profile::PowerShell | Profile::Pwsh => vec!["pwsh".into(), "powershell.exe".into()],
@@ -480,6 +546,7 @@ impl Session {
                     vec![path.clone()]
                 }
             }
+            Profile::Custom(cp) => vec![cp.path.clone()],
         };
         let mut child: Option<Box<dyn Child + Send + Sync>> = None;
         let mut shell_used = candidates_vec.last().cloned().unwrap_or_else(|| "powershell.exe".into());
@@ -607,6 +674,16 @@ impl Session {
                         cmd.arg(path);
                     }
                 }
+                Profile::Custom(cp) => {
+                    for arg in &cp.args {
+                        cmd.arg(arg);
+                    }
+                }
+            }
+            if let Some(start) = effective_wsl_cd.as_ref() {
+                for arg in wsl_launch_args(start) {
+                    cmd.arg(arg);
+                }
             }
             // Ensure package manager bins and developer tools are discoverable
             if let Ok(exe) = std::env::current_exe() {
@@ -660,9 +737,11 @@ impl Session {
                 }
                 cmd.env("WSLENV", wsl_env);
             }
-            if let Some(dir) = cwd.as_ref() {
-                if dir.is_dir() {
-                    cmd.cwd(dir.clone());
+            if effective_wsl_cd.is_none() {
+                if let Some(dir) = cwd.as_ref() {
+                    if dir.is_dir() {
+                        cmd.cwd(dir.clone());
+                    }
                 }
             }
             match slave.spawn_command(cmd) {
@@ -1092,5 +1171,21 @@ mod tests {
         let cell_0 = term.grid()[Line(0)][Column(0)].c;
         let orig_0 = saved_screen[0][Column(0)].c;
         assert_eq!(cell_0, orig_0, "Top line content must be preserved");
+    }
+
+    #[test]
+    fn test_wsl_launch_args_positional_safety() {
+        let home = wsl_launch_args(&WslStartDir::Home);
+        assert!(home.windows(2).any(|w| w[0] == "-e" && w[1] == "/bin/sh"));
+        assert_eq!(wsl_launch_args(&WslStartDir::Directory("~".into())), home);
+
+        let tilde = wsl_launch_args(&WslStartDir::Directory("~/dir; echo pwned".into()));
+        assert_eq!(tilde.last().map(String::as_str), Some("dir; echo pwned"));
+        assert!(!tilde[5].contains("echo pwned"));
+
+        assert_eq!(
+            wsl_launch_args(&WslStartDir::Directory("/mnt/c/Projects".into())),
+            vec!["--cd".to_string(), "/mnt/c/Projects".to_string()]
+        );
     }
 }

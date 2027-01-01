@@ -197,9 +197,10 @@ impl AtlasView {
                 Some(pane) => session_icon_for_pane(pane),
                 None => icons::TERMINAL,
             };
+            let active_pill_bg = self.elevated_surface(tb, 0.35);
             let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
                 (
-                    tb.elevated_bg,
+                    active_pill_bg,
                     tb.elevated_border,
                     tb.chrome_fg_active,
                     tb.accent,
@@ -221,7 +222,7 @@ impl AtlasView {
             // a translucent wash that would drop the title over a bright
             // blurred wallpaper in translucent mode.
             let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
+                crate::theme::lerp_color(active_pill_bg, tb.accent, 0.14)
             } else {
                 tb.card_hover
             };
@@ -411,9 +412,10 @@ impl AtlasView {
             } else {
                 (160.0, 40.0)
             };
+            let active_pill_bg = self.elevated_surface(tb, 0.35);
             let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
                 (
-                    tb.elevated_bg,
+                    active_pill_bg,
                     tb.elevated_border,
                     tb.chrome_fg_active,
                     tb.accent,
@@ -432,7 +434,7 @@ impl AtlasView {
                 (inactive_bg, inactive_border, chrome_ink, chrome_ink)
             };
             let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
+                crate::theme::lerp_color(active_pill_bg, tb.accent, 0.14)
             } else {
                 tb.card_hover
             };
@@ -555,9 +557,10 @@ impl AtlasView {
             } else {
                 (160.0, 40.0)
             };
+            let active_pill_bg = self.elevated_surface(tb, 0.35);
             let (pill_bg, pill_border, pill_fg, pill_icon) = if active {
                 (
-                    tb.elevated_bg,
+                    active_pill_bg,
                     tb.elevated_border,
                     tb.chrome_fg_active,
                     tb.accent,
@@ -576,7 +579,7 @@ impl AtlasView {
                 (inactive_bg, inactive_border, chrome_ink, chrome_ink)
             };
             let pill_hover = if active {
-                crate::theme::lerp_color(tb.elevated_bg, tb.accent, 0.10)
+                crate::theme::lerp_color(active_pill_bg, tb.accent, 0.14)
             } else {
                 tb.card_hover
             };

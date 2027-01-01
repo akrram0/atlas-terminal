@@ -90,6 +90,8 @@ pub struct Pane {
     pub running_cmd: Option<String>,
     /// Brand icon of the currently running foreground command.
     pub running_icon: Option<&'static str>,
+    /// True when the shell has an active WSL or SSH child process (skips Windows ghost text).
+    pub is_wsl_or_remote_child: bool,
 }
 
 pub struct Tab {
@@ -144,6 +146,138 @@ pub fn sanitize_working_dir(candidate: Option<PathBuf>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Strip surrounding quotes/whitespace commonly included when pasting Windows paths.
+pub fn clean_custom_directory_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+/// Expand `~` (or `~/...`) against the user's home directory.
+pub fn expand_custom_directory_path(raw: &str) -> PathBuf {
+    let cleaned = clean_custom_directory_input(raw);
+    if cleaned == "~" {
+        if let Some(home) = home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = cleaned
+        .strip_prefix("~/")
+        .or_else(|| cleaned.strip_prefix("~\\"))
+    {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(cleaned)
+}
+
+/// Resolve a custom directory setting to an existing, usable Windows directory.
+pub fn custom_working_dir(raw: &str) -> Option<PathBuf> {
+    if clean_custom_directory_input(raw).is_empty() {
+        return None;
+    }
+    sanitize_working_dir(Some(expand_custom_directory_path(raw)))
+}
+
+pub fn is_wsl_profile(profile: &Profile) -> bool {
+    matches!(profile, Profile::Wsl | Profile::WslDistro(_))
+}
+
+fn looks_like_windows_drive_or_unc(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    (bytes.len() >= 3
+        && bytes[1] == b':'
+        && bytes[0].is_ascii_alphabetic()
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || raw.starts_with("\\\\")
+        || raw.starts_with("//")
+}
+
+/// Resolve a custom WSL directory into an argument suitable for `wsl.exe --cd`.
+pub fn wsl_custom_cd(raw: &str) -> Option<String> {
+    let cleaned = clean_custom_directory_input(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    if looks_like_windows_drive_or_unc(&cleaned) {
+        let path = Path::new(&cleaned);
+        return if path.is_dir() {
+            Some(crate::wsl::windows_to_wsl_path(path))
+        } else {
+            None
+        };
+    }
+    if cleaned.starts_with('/') || cleaned.starts_with('~') {
+        return Some(cleaned.replace('\\', "/"));
+    }
+    custom_working_dir(&cleaned).map(|p| crate::wsl::windows_to_wsl_path(&p))
+}
+
+pub fn is_valid_custom_start_directory(raw: &str, is_wsl: bool) -> bool {
+    if is_wsl {
+        wsl_custom_cd(raw).is_some()
+    } else {
+        custom_working_dir(raw).is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileLaunchDir {
+    pub cwd: Option<PathBuf>,
+    pub wsl_cd: Option<crate::session::WslStartDir>,
+}
+
+/// Resolve one profile's independent startup setting into spawn parameters.
+/// WSL Home always maps to Linux `$HOME`, never Windows `%USERPROFILE%`.
+pub fn resolve_profile_launch(
+    setting: &crate::config::ProfileStartDirectory,
+    is_wsl: bool,
+    active_cwd: Option<PathBuf>,
+    active_wsl_path: Option<String>,
+) -> ProfileLaunchDir {
+    if is_wsl {
+        let cd = match setting.mode.as_str() {
+            "current" => active_wsl_path
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    let cleaned = clean_custom_directory_input(&s);
+                    if looks_like_windows_drive_or_unc(&cleaned) {
+                        crate::wsl::windows_to_wsl_path(Path::new(&cleaned))
+                    } else {
+                        cleaned.replace('\\', "/")
+                    }
+                })
+                .or_else(|| active_cwd.as_ref().map(|p| crate::wsl::windows_to_wsl_path(p)))
+                .unwrap_or_else(|| "~".to_string()),
+            "custom" => wsl_custom_cd(&setting.custom_directory).unwrap_or_else(|| "~".to_string()),
+            _ => "~".to_string(),
+        };
+        let target = if cd == "~" {
+            crate::session::WslStartDir::Home
+        } else {
+            crate::session::WslStartDir::Directory(cd.clone())
+        };
+        return ProfileLaunchDir {
+            cwd: Some(PathBuf::from(cd)),
+            wsl_cd: Some(target),
+        };
+    }
+
+    let cwd = match setting.mode.as_str() {
+        "current" => active_cwd
+            .and_then(|p| sanitize_working_dir(Some(p)))
+            .or_else(home_dir),
+        "custom" => custom_working_dir(&setting.custom_directory).or_else(home_dir),
+        _ => home_dir(),
+    };
+    ProfileLaunchDir { cwd, wsl_cd: None }
 }
 
 pub fn resolve_start_directory(
@@ -414,6 +548,29 @@ pub fn session_icon(title: &str, profile: &Profile) -> &'static str {
         icons::GIT
     } else if matches!(profile, Profile::PowerShell | Profile::Pwsh) {
         icons::POWERSHELL
+    } else if let Profile::Custom(cp) = profile {
+        let icon = cp.icon.as_str();
+        if icon.contains("powershell") {
+            icons::POWERSHELL
+        } else if icon.contains("cmd") {
+            icons::CMD
+        } else if icon.contains("git") {
+            icons::GIT
+        } else if icon.contains("ubuntu") {
+            icons::UBUNTU
+        } else if icon.contains("arch") {
+            icons::ARCH
+        } else if icon.contains("debian") {
+            icons::DEBIAN
+        } else if icon.contains("kali") {
+            icons::KALI
+        } else if icon.contains("fedora") {
+            icons::FEDORA
+        } else if icon.contains("alpine") {
+            icons::ALPINE
+        } else {
+            icons::TERMINAL
+        }
     } else if lower.contains("ubuntu") {
         icons::UBUNTU
     } else if lower.contains("arch") {
@@ -454,6 +611,7 @@ pub fn profile_title(profile: &Profile) -> String {
         Profile::Claude => "Claude Code".to_string(),
         Profile::Antigravity => "Antigravity".to_string(),
         Profile::CustomTool { name, .. } => name.clone(),
+        Profile::Custom(cp) => cp.title.clone(),
     }
 }
 
@@ -668,5 +826,29 @@ mod tests {
         motion.is_settled = true;
         let p_end = motion.current_pos();
         assert_eq!(p_end, (0.0, 6.0));
+    }
+
+    #[test]
+    fn test_wsl_and_custom_start_dir_resolution() {
+        use crate::config::ProfileStartDirectory;
+        assert_eq!(clean_custom_directory_input(r#"  "C:\Atlas"  "#), r"C:\Atlas");
+        assert_eq!(
+            wsl_custom_cd(r"~/projects\atlas").as_deref(),
+            Some("~/projects/atlas")
+        );
+        assert_eq!(wsl_custom_cd(r"C:\").as_deref(), Some("/mnt/c/"));
+        assert_eq!(wsl_custom_cd(r"C:\definitely_missing_xyz_12345"), None);
+
+        let home_setting = ProfileStartDirectory::default();
+        let wsl_home = resolve_profile_launch(
+            &home_setting,
+            true,
+            Some(PathBuf::from(r"C:\Users\Someone")),
+            Some("/mnt/c/".to_string()),
+        );
+        assert_eq!(wsl_home.wsl_cd, Some(crate::session::WslStartDir::Home));
+        let win_home = resolve_profile_launch(&home_setting, false, None, None);
+        assert_eq!(win_home.wsl_cd, None);
+        assert_eq!(win_home.cwd, home_dir());
     }
 }

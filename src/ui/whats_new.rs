@@ -32,10 +32,45 @@ pub struct ReleaseHighlight {
 }
 
 pub const CURRENT_RELEASE: ReleaseHighlight = ReleaseHighlight {
-    version: "0.2.51",
-    codename: "Multi-Monitor Snap Stability & PowerShell Word Navigation",
-    date: "November 2026",
+    version: "0.2.52",
+    codename: "PSReadLine Chords, WSL Completion, Glass Surfaces & Profile Imports",
+    date: "December 2026",
     highlights: &[
+        FeatureHighlight {
+            category: "Keyboard & Shell Input",
+            icon: icons::KEYBOARD,
+            title: "PSReadLine Editing Chords & Clean Ctrl+Shift Passthrough",
+            description: "Unmatched Ctrl+Shift chords now reach the shell instead of being dropped, Shift+Home/End select to line edges, and Ctrl+A stays reserved for shells. Scroll-to-top/bottom moved to Ctrl+Shift+Home/End so Ctrl+Home/End line deletion keeps working (Issue #11 / PR #12).",
+            badge: Some("Issue #11 Fixed"),
+        },
+        FeatureHighlight {
+            category: "Shells & WSL",
+            icon: icons::LINUX,
+            title: "WSL-Safe Ghost Suggestions & Tab Freedom",
+            description: "Disabled Windows cwd/frecency ghost predictions inside WSL/SSH sessions, added Settings toggles for Inline Ghost Suggestions and Tab acceptance, and kept Tab forwarded to your shell by default (Issue #16).",
+            badge: Some("Issue #16 Fixed"),
+        },
+        FeatureHighlight {
+            category: "UI & Glassmorphism",
+            icon: icons::SUN,
+            title: "Translucent Elevated Cards & Overlays",
+            description: "Settings cards, What's New panels, active tab pills, and floating menus now scale smoothly above the window's acrylic opacity instead of rendering as solid opaque blocks (Issue #14).",
+            badge: Some("Issue #14 Fixed"),
+        },
+        FeatureHighlight {
+            category: "UI & Menus",
+            icon: icons::SLIDERS,
+            title: "Viewport-Clamped Dropdown Menus",
+            description: "Launch menu and Command Palette dropdowns now clamp cleanly to the window height with non-shrinking scrollable items and accurate anchor animations on short windows (Issue #15).",
+            badge: Some("Issue #15 Fixed"),
+        },
+        FeatureHighlight {
+            category: "Profiles & Startup",
+            icon: icons::TERMINAL,
+            title: "Persistent Custom Profiles, WT Import & Per-Profile Start Dirs",
+            description: "Preserved manual profile.json edits across rescans, added one-click Windows Terminal settings.json profile import, and added independent per-profile startup directories with Linux-side WSL $HOME support (Issue #13 / PR #17).",
+            badge: Some("Issue #13 Fixed"),
+        },
         FeatureHighlight {
             category: "Windows & Multi-Monitor",
             icon: icons::TERMINAL,
@@ -321,6 +356,7 @@ impl AtlasView {
     ) -> AnyElement {
         let release = latest_release();
         let checkbox_active = self.app_settings.show_whats_new_on_update;
+        let card_bg = self.elevated_surface(theme, 0.22);
 
         div()
             .flex()
@@ -332,7 +368,7 @@ impl AtlasView {
                     .w(relative(1.0))
                     .min_w(px(0.0))
                     .rounded(px(10.0))
-                    .bg(theme.elevated_bg)
+                    .bg(card_bg)
                     .border_1()
                     .border_color(theme.elevated_border)
                     .p(px(20.0))
@@ -531,7 +567,7 @@ impl AtlasView {
                     .w(relative(1.0))
                     .min_w(px(0.0))
                     .rounded(px(10.0))
-                    .bg(theme.elevated_bg)
+                    .bg(card_bg)
                     .border_1()
                     .border_color(theme.elevated_border)
                     .p(px(16.0))
@@ -633,7 +669,7 @@ mod tests {
     #[test]
     fn test_current_release_metadata_valid() {
         let release = latest_release();
-        assert_eq!(release.version, "0.2.51");
+        assert_eq!(release.version, "0.2.52");
         assert!(!release.codename.is_empty());
         assert!(!release.date.is_empty());
         assert!(release.highlights.len() >= 4);

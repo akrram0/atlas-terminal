@@ -104,6 +104,24 @@ impl Theme {
         lum > 0.5
     }
 
+    /// Translucency-aware elevated surface fill: keeps cards, active pills, and
+    /// overlays slightly more opaque than the base frosted sheet when translucent
+    /// so visual hierarchy and text legibility stay intact.
+    #[inline]
+    pub fn elevated_surface(&self, is_translucent: bool, opacity: f32, boost: f32) -> Rgba {
+        if !is_translucent {
+            return self.elevated_bg;
+        }
+        let op = opacity.clamp(0.0, 1.0);
+        let boost = boost.clamp(0.0, 1.0);
+        let a = if op <= 0.005 {
+            (boost * 0.5).clamp(0.0, 0.28)
+        } else {
+            (op + boost * (1.0 - op)).clamp(0.0, 1.0)
+        };
+        Rgba { a, ..self.elevated_bg }
+    }
+
     /// Apple macOS Light: pristine paper sheet (#FFFFFF) over System Gray chrome (#F2F2F7),
     /// deep carbon ink (#1D1D1F), terracotta rust accent (#C05A28), and a high-contrast
     /// ANSI palette tuned for crisp legibility in light mode.
@@ -2178,5 +2196,16 @@ mod tests {
     #[test]
     fn test_delete_custom_theme_nonexistent() {
         assert!(!delete_custom_theme("nonexistent_theme_xyz123"));
+    }
+
+    #[test]
+    fn test_elevated_surface_translucency_scaling() {
+        let t = Theme::dark();
+        assert_eq!(t.elevated_surface(false, 0.3, 0.22), t.elevated_bg);
+        let glass = t.elevated_surface(true, 0.3, 0.22);
+        assert!(glass.a > 0.3 && glass.a < 0.6);
+        assert_eq!(glass.r, t.elevated_bg.r);
+        let clear = t.elevated_surface(true, 0.0, 0.22);
+        assert!(clear.a > 0.0 && clear.a <= 0.12);
     }
 }

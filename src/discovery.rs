@@ -34,6 +34,9 @@ pub struct UserProfile {
     pub wsl_distros: Vec<DiscoveredWsl>,
     #[serde(default)]
     pub tools: Vec<DiscoveredTool>,
+    /// User-defined or imported profiles (e.g. from Windows Terminal). Never wiped by rescans.
+    #[serde(default)]
+    pub custom_profiles: Vec<CustomProfile>,
 }
 
 fn default_schema_version() -> u32 {
@@ -87,6 +90,9 @@ pub struct DiscoveredShell {
     pub path: String,
     pub icon: String,
     pub is_default: bool,
+    /// When `true`, preserved across environment rescans and menu verification.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 /// A WSL distribution registered in the per-user Windows Registry.
@@ -97,6 +103,8 @@ pub struct DiscoveredWsl {
     pub icon: String,
     pub version: u32,
     pub is_default: bool,
+    #[serde(default)]
+    pub manual: bool,
 }
 
 /// An AI agent or developer CLI tool detected on PATH.
@@ -106,6 +114,33 @@ pub struct DiscoveredTool {
     pub title: String,
     pub path: String,
     pub icon: String,
+    #[serde(default)]
+    pub manual: bool,
+}
+
+fn default_terminal_icon() -> String {
+    icons::TERMINAL.to_string()
+}
+
+fn default_manual_source() -> String {
+    "manual".to_string()
+}
+
+/// A manually configured or imported (e.g. Windows Terminal) launch profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProfile {
+    pub id: String,
+    pub title: String,
+    /// Executable path or command name (launched directly without shell interpolation).
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub starting_directory: Option<String>,
+    #[serde(default = "default_terminal_icon")]
+    pub icon: String,
+    #[serde(default = "default_manual_source")]
+    pub source: String,
 }
 
 /// Raw result of an environment probe.
@@ -127,6 +162,7 @@ impl Default for UserProfile {
             shells: Vec::new(),
             wsl_distros: Vec::new(),
             tools: Vec::new(),
+            custom_profiles: Vec::new(),
         }
     }
 }
@@ -192,22 +228,41 @@ impl UserProfile {
     }
 
     /// Reconcile cached profile with a fresh environment scan.
+    /// Preserves any entries marked `manual: true` and all `custom_profiles`.
     /// Returns `true` if any shell, distro, or tool changed.
     pub fn reconcile(&mut self, env: DiscoveredEnv) -> bool {
         let mut changed = false;
 
-        if self.shells != env.shells {
-            self.shells = env.shells;
+        let mut next_shells = env.shells;
+        for s in &self.shells {
+            if s.manual && !next_shells.iter().any(|n| n.id.eq_ignore_ascii_case(&s.id)) {
+                next_shells.push(s.clone());
+            }
+        }
+        if self.shells != next_shells {
+            self.shells = next_shells;
             changed = true;
         }
 
-        if self.wsl_distros != env.wsl_distros {
-            self.wsl_distros = env.wsl_distros;
+        let mut next_wsl = env.wsl_distros;
+        for d in &self.wsl_distros {
+            if d.manual && !next_wsl.iter().any(|n| n.name.eq_ignore_ascii_case(&d.name)) {
+                next_wsl.push(d.clone());
+            }
+        }
+        if self.wsl_distros != next_wsl {
+            self.wsl_distros = next_wsl;
             changed = true;
         }
 
-        if self.tools != env.tools {
-            self.tools = env.tools;
+        let mut next_tools = env.tools;
+        for t in &self.tools {
+            if t.manual && !next_tools.iter().any(|n| n.name.eq_ignore_ascii_case(&t.name)) {
+                next_tools.push(t.clone());
+            }
+        }
+        if self.tools != next_tools {
+            self.tools = next_tools;
             changed = true;
         }
 
@@ -230,7 +285,7 @@ impl UserProfile {
         changed
     }
 
-    /// Check if a given shell id or distro name is installed.
+    /// Check if a given shell id, distro name, or custom profile id is available.
     pub fn is_shell_or_distro_available(&self, id: &str) -> bool {
         let lower = id.to_ascii_lowercase();
         if self.shells.iter().any(|s| s.id.eq_ignore_ascii_case(&lower)) {
@@ -239,6 +294,12 @@ impl UserProfile {
         if let Some(distro_name) = lower.strip_prefix("wsl:") {
             return self.wsl_distros.iter().any(|d| d.name.eq_ignore_ascii_case(distro_name));
         }
+        if let Some(custom_id) = lower.strip_prefix("custom:") {
+            return self.custom_profiles.iter().any(|c| c.id.eq_ignore_ascii_case(custom_id));
+        }
+        if self.custom_profiles.iter().any(|c| c.id.eq_ignore_ascii_case(&lower)) {
+            return true;
+        }
         if self.wsl_distros.iter().any(|d| d.name.eq_ignore_ascii_case(&lower)) {
             return true;
         }
@@ -246,6 +307,37 @@ impl UserProfile {
             return true;
         }
         false
+    }
+
+    /// Import visible profiles from Windows Terminal's `settings.json` into `custom_profiles`.
+    /// Manual entries and Atlas-discovered items are preserved untouched.
+    pub fn import_windows_terminal_profiles(&mut self) -> Result<(usize, Vec<CustomProfile>, PathBuf), String> {
+        let candidates = windows_terminal_settings_candidates();
+        let path = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "Windows Terminal settings.json was not found".to_string())?;
+        const MAX_WT_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("Failed to read Windows Terminal settings metadata: {e}"))?;
+        if meta.len() > MAX_WT_SETTINGS_BYTES {
+            return Err("Windows Terminal settings.json exceeds 2 MiB safety limit".to_string());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read Windows Terminal settings.json: {e}"))?;
+        let imported = parse_windows_terminal_profiles(&raw)?;
+        let count = imported.len();
+        for cp in &imported {
+            if let Some(pos) = self.custom_profiles.iter().position(|existing| {
+                existing.source == "windows_terminal" && existing.id.eq_ignore_ascii_case(&cp.id)
+            }) {
+                self.custom_profiles[pos] = cp.clone();
+            } else if !self.custom_profiles.iter().any(|existing| existing.id.eq_ignore_ascii_case(&cp.id)) {
+                self.custom_profiles.push(cp.clone());
+            }
+        }
+        self.save();
+        Ok((count, imported, path))
     }
 
     /// Record a recent working directory (up to 10 entries, most recent first).
@@ -267,17 +359,17 @@ impl UserProfile {
     pub fn verify_installed(&mut self) -> bool {
         let mut changed = false;
 
-        // Verify tools
+        // Verify tools (never prune user-added manual entries)
         let before_tools = self.tools.len();
-        self.tools.retain(|t| Path::new(&t.path).is_file());
+        self.tools.retain(|t| t.manual || Path::new(&t.path).is_file());
         if self.tools.len() != before_tools {
             changed = true;
         }
 
-        // Verify shells
+        // Verify shells (never prune user-added manual entries)
         let before_shells = self.shells.len();
         self.shells.retain(|s| {
-            if s.id == "powershell" || s.id == "cmd" {
+            if s.manual || s.id == "powershell" || s.id == "cmd" {
                 true
             } else {
                 Path::new(&s.path).is_file()
@@ -287,11 +379,11 @@ impl UserProfile {
             changed = true;
         }
 
-        // Verify WSL distros directly against registry
+        // Verify WSL distros directly against registry (never prune manual entries)
         let live_distros = wsl::all_distros();
         let live_names: Vec<String> = live_distros.iter().map(|d| d.name.to_ascii_lowercase()).collect();
         let before_distros = self.wsl_distros.len();
-        self.wsl_distros.retain(|d| live_names.contains(&d.name.to_ascii_lowercase()));
+        self.wsl_distros.retain(|d| d.manual || live_names.contains(&d.name.to_ascii_lowercase()));
         if self.wsl_distros.len() != before_distros {
             changed = true;
         }
@@ -372,9 +464,20 @@ impl UserProfile {
             }
             Profile::CustomTool { name, path } => {
                 if !Path::new(path).is_file() {
-                    self.tools.retain(|t| t.name != *name);
+                    self.tools.retain(|t| t.manual || t.name != *name);
                     self.save();
                     let msg = format!("Tool '{name}' was not found. Falling back to PowerShell.");
+                    let fallback = self.fallback_profile();
+                    return (fallback, Some(msg));
+                }
+                (profile.clone(), None)
+            }
+            Profile::Custom(cp) => {
+                let exists = Path::new(&cp.path).is_file()
+                    || find_executable_on_path(&cp.path).is_some()
+                    || find_executable_on_path(cp.path.strip_suffix(".exe").unwrap_or(&cp.path)).is_some();
+                if !exists {
+                    let msg = format!("Profile '{}' executable '{}' was not found. Falling back to PowerShell.", cp.title, cp.path);
                     let fallback = self.fallback_profile();
                     return (fallback, Some(msg));
                 }
@@ -434,6 +537,7 @@ fn detect_shells() -> Vec<DiscoveredShell> {
             path,
             icon: icons::POWERSHELL.to_string(),
             is_default: true,
+            manual: false,
         });
     }
 
@@ -446,6 +550,7 @@ fn detect_shells() -> Vec<DiscoveredShell> {
             path,
             icon: icons::POWERSHELL.to_string(),
             is_default: !has_pwsh,
+            manual: false,
         });
     }
 
@@ -458,6 +563,7 @@ fn detect_shells() -> Vec<DiscoveredShell> {
             path,
             icon: icons::CMD.to_string(),
             is_default: false,
+            manual: false,
         });
     }
 
@@ -470,6 +576,7 @@ fn detect_shells() -> Vec<DiscoveredShell> {
             path,
             icon: icons::GIT.to_string(),
             is_default: false,
+            manual: false,
         });
     }
 
@@ -486,6 +593,7 @@ fn detect_wsl_distros() -> Vec<DiscoveredWsl> {
             icon: d.icon.to_string(),
             version: d.version,
             is_default: d.is_default,
+            manual: false,
         })
         .collect()
 }
@@ -519,6 +627,7 @@ fn detect_tools() -> Vec<DiscoveredTool> {
                 title: title.to_string(),
                 path,
                 icon: icon.to_string(),
+                manual: false,
             });
         }
     }
@@ -1013,6 +1122,233 @@ pub fn build_enriched_path() -> std::ffi::OsString {
     std::env::join_paths(paths).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
 }
 
+/// Standard candidate locations for Windows Terminal's `settings.json`.
+pub fn windows_terminal_settings_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        out.push(
+            base.join("Packages")
+                .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+                .join("LocalState")
+                .join("settings.json"),
+        );
+        out.push(
+            base.join("Packages")
+                .join("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe")
+                .join("LocalState")
+                .join("settings.json"),
+        );
+        out.push(base.join("Microsoft").join("Windows Terminal").join("settings.json"));
+    }
+    out
+}
+
+/// Strip `//` line comments, `/* */` block comments, and trailing commas outside JSON strings.
+pub fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_str {
+            no_comments.push(ch as char);
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+            no_comments.push('"');
+            i += 1;
+        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            // Preserve UTF-8 scalar values intact outside comments.
+            let rest = &input[i..];
+            if let Some(c) = rest.chars().next() {
+                no_comments.push(c);
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Remove trailing commas before `}` or `]`.
+    let mut out = String::with_capacity(no_comments.len());
+    let chars: Vec<char> = no_comments.chars().collect();
+    let mut j = 0;
+    in_str = false;
+    escaped = false;
+    while j < chars.len() {
+        let c = chars[j];
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+        } else if c == ',' {
+            let mut k = j + 1;
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < chars.len() && (chars[k] == '}' || chars[k] == ']') {
+                j += 1;
+                continue;
+            }
+            out.push(c);
+            j += 1;
+        } else {
+            out.push(c);
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Split a Windows Terminal `commandline` into `(executable, args)` without invoking a shell.
+pub fn split_commandline(cmdline: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = cmdline.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            return None;
+        }
+        if c == '"' {
+            in_quotes = !in_quotes;
+        } else if c.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let exe = tokens.remove(0);
+    Some((exe, tokens))
+}
+
+fn slugify_profile_id(raw: &str) -> String {
+    let s: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    s.trim_matches('-').to_string()
+}
+
+fn icon_for_wt_profile(name: &str, exe: &str) -> String {
+    let combo = format!("{} {}", name.to_ascii_lowercase(), exe.to_ascii_lowercase());
+    if combo.contains("powershell") || combo.contains("pwsh") {
+        icons::POWERSHELL.to_string()
+    } else if combo.contains("cmd.exe") || combo.contains("command prompt") {
+        icons::CMD.to_string()
+    } else if combo.contains("git") && combo.contains("bash") {
+        icons::GIT.to_string()
+    } else if combo.contains("wsl") || combo.contains("ubuntu") || combo.contains("arch") || combo.contains("debian") || combo.contains("fedora") || combo.contains("kali") || combo.contains("alpine") {
+        wsl::icon_for_name(&combo).to_string()
+    } else {
+        icons::TERMINAL.to_string()
+    }
+}
+
+/// Parse visible profiles from Windows Terminal's `settings.json` (JSONC supported).
+pub fn parse_windows_terminal_profiles(jsonc: &str) -> Result<Vec<CustomProfile>, String> {
+    let clean = strip_jsonc(jsonc);
+    let root: serde_json::Value = serde_json::from_str(&clean)
+        .map_err(|e| format!("Invalid Windows Terminal JSON: {e}"))?;
+
+    let list = root
+        .get("profiles")
+        .and_then(|p| p.get("list").or(Some(p)))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "No profiles list found in Windows Terminal settings.json".to_string())?;
+
+    let mut out = Vec::new();
+    for item in list {
+        if item.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() || name.chars().any(char::is_control) {
+            continue;
+        }
+        let Some(cmdline) = item.get("commandline").and_then(|v| v.as_str()) else {
+            // Generated profiles without commandline (e.g. Azure Cloud Shell / VS Dev prompt)
+            // cannot be launched directly; skip them safely.
+            continue;
+        };
+        let Some((path, args)) = split_commandline(cmdline) else {
+            continue;
+        };
+        let raw_id = item
+            .get("guid")
+            .and_then(|v| v.as_str())
+            .map(|g| format!("wt-{}", slugify_profile_id(g)))
+            .filter(|id| id.len() > 3)
+            .unwrap_or_else(|| format!("wt-{}", slugify_profile_id(name)));
+        if out.iter().any(|p: &CustomProfile| p.id.eq_ignore_ascii_case(&raw_id)) {
+            continue;
+        }
+        let starting_directory = item
+            .get("startingDirectory")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(str::to_string);
+        let icon = icon_for_wt_profile(name, &path);
+        out.push(CustomProfile {
+            id: raw_id,
+            title: name.to_string(),
+            path,
+            args,
+            starting_directory,
+            icon,
+            source: "windows_terminal".to_string(),
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,6 +1364,7 @@ mod tests {
             path: r"C:\Program Files\PowerShell\7\pwsh.exe".to_string(),
             icon: icons::POWERSHELL.to_string(),
             is_default: true,
+            manual: false,
         });
         profile.wsl_distros.push(DiscoveredWsl {
             name: "archlinux".to_string(),
@@ -1035,12 +1372,14 @@ mod tests {
             icon: icons::ARCH.to_string(),
             version: 2,
             is_default: true,
+            manual: false,
         });
         profile.tools.push(DiscoveredTool {
             name: "opencode".to_string(),
             title: "OpenCode".to_string(),
             path: r"C:\Users\Developer\AppData\Local\pnpm\bin\opencode.cmd".to_string(),
             icon: icons::OPENCODE_MARK.to_string(),
+            manual: false,
         });
 
         let json = serde_json::to_string_pretty(&profile).expect("must serialize");
@@ -1065,6 +1404,7 @@ mod tests {
             path: "cmd.exe".to_string(),
             icon: icons::CMD.to_string(),
             is_default: false,
+            manual: false,
         });
 
         let fresh_env = DiscoveredEnv {
@@ -1075,6 +1415,7 @@ mod tests {
                     path: "pwsh.exe".to_string(),
                     icon: icons::POWERSHELL.to_string(),
                     is_default: true,
+                    manual: false,
                 },
                 DiscoveredShell {
                     id: "cmd".to_string(),
@@ -1082,6 +1423,7 @@ mod tests {
                     path: "cmd.exe".to_string(),
                     icon: icons::CMD.to_string(),
                     is_default: false,
+                    manual: false,
                 },
             ],
             wsl_distros: vec![DiscoveredWsl {
@@ -1090,12 +1432,14 @@ mod tests {
                 icon: icons::ARCH.to_string(),
                 version: 2,
                 is_default: true,
+                manual: false,
             }],
             tools: vec![DiscoveredTool {
                 name: "claude".to_string(),
                 title: "Claude Code".to_string(),
                 path: "claude.exe".to_string(),
                 icon: icons::CLAUDE_MARK.to_string(),
+                manual: false,
             }],
         };
 
@@ -1108,6 +1452,71 @@ mod tests {
     }
 
     #[test]
+    fn test_manual_profiles_survive_reconcile_and_wt_jsonc_import() {
+        let mut profile = UserProfile::default();
+        profile.shells.push(DiscoveredShell {
+            id: "nushell".to_string(),
+            title: "Nushell".to_string(),
+            path: r"C:\tools\nu.exe".to_string(),
+            icon: icons::TERMINAL.to_string(),
+            is_default: false,
+            manual: true,
+        });
+        profile.custom_profiles.push(CustomProfile {
+            id: "my-ssh".to_string(),
+            title: "My Server".to_string(),
+            path: "ssh.exe".to_string(),
+            args: vec!["user@example.com".to_string()],
+            starting_directory: None,
+            icon: icons::TERMINAL.to_string(),
+            source: "manual".to_string(),
+        });
+
+        let _ = profile.reconcile(DiscoveredEnv {
+            shells: vec![],
+            wsl_distros: vec![],
+            tools: vec![],
+        });
+        assert!(profile.shells.iter().any(|s| s.id == "nushell"));
+        assert_eq!(profile.custom_profiles.len(), 1);
+        assert!(profile.verify_installed() == false);
+        assert!(profile.shells.iter().any(|s| s.id == "nushell"));
+
+        let wt_jsonc = r#"{
+            // Windows Terminal comment with trailing comma
+            "profiles": {
+                "list": [
+                    {
+                        "guid": "{61c54bbd-c2c6-5271-96e7-009a87ff44bf}",
+                        "name": "Dev PowerShell",
+                        "commandline": "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo -NoProfile",
+                        "startingDirectory": "C:\\Projects",
+                    },
+                    {
+                        "guid": "{00000000-0000-0000-0000-000000000001}",
+                        "name": "Hidden Shell",
+                        "commandline": "cmd.exe",
+                        "hidden": true,
+                    },
+                    /* Block comment */
+                    {
+                        "name": "URL Test",
+                        "commandline": "https://example.com",
+                    },
+                ],
+            },
+        }"#;
+        let parsed = parse_windows_terminal_profiles(wt_jsonc).expect("must parse jsonc");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Dev PowerShell");
+        assert_eq!(parsed[0].path, r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(parsed[0].args, vec!["-NoLogo", "-NoProfile"]);
+        assert_eq!(parsed[0].starting_directory.as_deref(), Some(r"C:\Projects"));
+        assert_eq!(parsed[1].title, "URL Test");
+        assert_eq!(parsed[1].path, "https://example.com");
+    }
+
+    #[test]
     fn test_verify_or_fallback_graceful_handling() {
         let mut profile = UserProfile::default();
         profile.shells.push(DiscoveredShell {
@@ -1116,6 +1525,7 @@ mod tests {
             path: "powershell.exe".to_string(),
             icon: icons::POWERSHELL.to_string(),
             is_default: true,
+            manual: false,
         });
 
         // Request a WSL distro that does not exist on machine

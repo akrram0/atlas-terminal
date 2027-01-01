@@ -131,8 +131,8 @@ pub fn default_shortcuts() -> HashMap<String, String> {
     m.insert(ACTION_SCROLL_LINE_DOWN.to_string(), "ctrl+shift+down".to_string());
     m.insert(ACTION_SCROLL_PAGE_UP.to_string(), "shift+pageup".to_string());
     m.insert(ACTION_SCROLL_PAGE_DOWN.to_string(), "shift+pagedown".to_string());
-    m.insert(ACTION_SCROLL_TO_TOP.to_string(), "shift+home".to_string());
-    m.insert(ACTION_SCROLL_TO_BOTTOM.to_string(), "shift+end".to_string());
+    m.insert(ACTION_SCROLL_TO_TOP.to_string(), "ctrl+shift+home".to_string());
+    m.insert(ACTION_SCROLL_TO_BOTTOM.to_string(), "ctrl+shift+end".to_string());
     m.insert(ACTION_OPEN_URL_PICKER.to_string(), "ctrl+shift+u".to_string());
     m.insert(ACTION_PALETTE.to_string(), "ctrl+k".to_string());
     m.insert(ACTION_FULLSCREEN.to_string(), "f11".to_string());
@@ -154,6 +154,40 @@ pub fn default_shortcuts() -> HashMap<String, String> {
     m.insert(ACTION_NEW_TAB_OPENCODE.to_string(), "ctrl+shift+5".to_string());
     m.insert(ACTION_NEW_TAB_ANTIGRAVITY.to_string(), "ctrl+shift+6".to_string());
     m
+}
+
+/// Releases Shift+Home/End (PSReadLine selection) on upgraded settings files.
+/// Moves legacy default scroll bindings to Ctrl+Shift+Home/End so PSReadLine's
+/// Ctrl+Home/End line-deletion chords stay free too.
+fn remap_shell_editing_shortcuts(shortcuts: &mut HashMap<String, String>) -> bool {
+    let mut changed = false;
+    for (action, old, new) in [
+        (ACTION_SCROLL_TO_TOP, "shift+home", "ctrl+shift+home"),
+        (ACTION_SCROLL_TO_BOTTOM, "shift+end", "ctrl+shift+end"),
+    ] {
+        if shortcuts.get(action).map(String::as_str) == Some(old) {
+            shortcuts.insert(action.to_string(), new.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn migrate_shortcuts(s: &mut AppSettingsFile) -> bool {
+    let needs_save = s.shortcut_schema < 3;
+    let defaults = default_shortcuts();
+    if s.shortcut_schema < 2 {
+        s.shortcuts = defaults.clone();
+        s.shortcut_schema = 2;
+    }
+    if s.shortcut_schema < 3 {
+        remap_shell_editing_shortcuts(&mut s.shortcuts);
+        s.shortcut_schema = 3;
+    }
+    for (action, chord) in defaults {
+        s.shortcuts.entry(action).or_insert(chord);
+    }
+    needs_save
 }
 
 pub fn format_keystroke_chord(ks: &Keystroke) -> Option<String> {
@@ -274,6 +308,24 @@ impl SettingsTab {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileStartDirectory {
+    /// One of "home", "current", or "custom".
+    #[serde(default = "default_start_dir")]
+    pub mode: String,
+    #[serde(default)]
+    pub custom_directory: String,
+}
+
+impl Default for ProfileStartDirectory {
+    fn default() -> Self {
+        Self {
+            mode: default_start_dir(),
+            custom_directory: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettingsFile {
     #[serde(default = "default_theme_mode")]
@@ -323,6 +375,16 @@ pub struct AppSettingsFile {
     pub default_shell: String,
     #[serde(default = "default_start_dir")]
     pub start_directory: String,
+    /// Legacy shared custom directory field kept solely for one-time migration.
+    #[serde(default)]
+    pub custom_start_directory: String,
+    /// Independent startup directory settings keyed by `Profile::to_serialized_id()`.
+    #[serde(default)]
+    pub profile_start_directories: HashMap<String, ProfileStartDirectory>,
+    #[serde(default = "default_true")]
+    pub ghost_suggestions: bool,
+    #[serde(default)]
+    pub ghost_accept_with_tab: bool,
     #[serde(default = "default_scrollback")]
     pub scrollback_lines: usize,
     #[serde(default = "default_confirm_close")]
@@ -507,10 +569,14 @@ impl Default for AppSettingsFile {
             letter_animations: default_true(),
             tab_bar_position: default_tab_bar_position(),
             tiling_gap: default_tiling_gap(),
-            shortcut_schema: 2,
+            shortcut_schema: 3,
             shortcuts: default_shortcuts(),
             default_shell: default_shell(),
             start_directory: default_start_dir(),
+            custom_start_directory: String::new(),
+            profile_start_directories: HashMap::new(),
+            ghost_suggestions: true,
+            ghost_accept_with_tab: false,
             scrollback_lines: default_scrollback(),
             confirm_close_process: default_confirm_close(),
             copy_on_select: default_copy_on_select(),
@@ -538,6 +604,88 @@ impl Default for AppSettingsFile {
     }
 }
 
+impl AppSettingsFile {
+    /// Normalize per-profile startup directories and perform a one-time migration
+    /// from legacy shared fields (never leaking Windows paths into WSL profiles).
+    /// Returns `true` when migration mutated persisted fields.
+    pub fn normalize_start_directory(&mut self) -> bool {
+        let mut changed = false;
+        for entry in self.profile_start_directories.values_mut() {
+            let prev = entry.mode.clone();
+            normalize_profile_start_mode(&mut entry.mode);
+            if entry.mode != prev {
+                changed = true;
+            }
+        }
+
+        let raw = self.start_directory.trim();
+        let legacy_mode = match raw.to_ascii_lowercase().as_str() {
+            "current" => "current".to_string(),
+            "custom" => "custom".to_string(),
+            "home" | "" => default_start_dir(),
+            _ => "custom".to_string(),
+        };
+        let legacy_custom = if legacy_mode == "custom" && !raw.eq_ignore_ascii_case("custom") {
+            raw.to_string()
+        } else {
+            self.custom_start_directory.trim().to_string()
+        };
+
+        if self.start_directory != default_start_dir() || !self.custom_start_directory.is_empty() {
+            changed = true;
+        }
+        self.start_directory = default_start_dir();
+        self.custom_start_directory.clear();
+
+        if self.profile_start_directories.is_empty()
+            && (legacy_mode != default_start_dir() || !legacy_custom.is_empty())
+        {
+            let legacy_entry = ProfileStartDirectory {
+                mode: legacy_mode,
+                custom_directory: legacy_custom,
+            };
+            for key in [
+                "powershell",
+                "pwsh",
+                "cmd",
+                "gitbash",
+                "opencode",
+                "claude",
+                "antigravity",
+            ] {
+                self.profile_start_directories
+                    .insert(key.to_string(), legacy_entry.clone());
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn profile_start_directory_for_key(&self, key: &str) -> ProfileStartDirectory {
+        self.profile_start_directories
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_profile_start_directory_for_key(
+        &mut self,
+        key: &str,
+        mut entry: ProfileStartDirectory,
+    ) {
+        normalize_profile_start_mode(&mut entry.mode);
+        self.profile_start_directories.insert(key.to_string(), entry);
+    }
+}
+
+fn normalize_profile_start_mode(mode: &mut String) {
+    *mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "current" => "current".to_string(),
+        "custom" => "custom".to_string(),
+        _ => default_start_dir(),
+    };
+}
+
 pub fn load_app_settings() -> AppSettingsFile {
     let base = crate::user_data_dir();
     let settings_path = base.join("settings.json");
@@ -548,21 +696,18 @@ pub fn load_app_settings() -> AppSettingsFile {
 
     if let Ok(content) = content {
         if let Ok(mut s) = serde_json::from_str::<AppSettingsFile>(&content) {
+            let mut needs_save = s.normalize_start_directory();
             if s.theme_dark.is_empty() {
                 s.theme_dark = default_theme_dark();
             }
             if s.theme_light.is_empty() {
                 s.theme_light = default_theme_light();
             }
-            if s.shortcut_schema < 2 {
-                s.shortcuts = default_shortcuts();
-                s.shortcut_schema = 2;
+            if migrate_shortcuts(&mut s) {
+                needs_save = true;
+            }
+            if needs_save {
                 save_app_settings(&s);
-            } else {
-                let defaults = default_shortcuts();
-                for (action, chord) in defaults {
-                    s.shortcuts.entry(action).or_insert(chord);
-                }
             }
             return s;
         }
@@ -681,5 +826,68 @@ mod tests {
         assert_eq!(loaded.ascii_ink, false);
         assert_eq!(loaded.ascii_ink_size, "compact");
         assert_eq!(loaded.letter_animations, false);
+    }
+
+    #[test]
+    fn test_shortcut_migration_preserves_custom_and_avoids_psreadline() {
+        let defaults = default_shortcuts();
+        assert_eq!(
+            defaults.get(ACTION_SCROLL_TO_TOP).map(String::as_str),
+            Some("ctrl+shift+home")
+        );
+        assert_eq!(
+            defaults.get(ACTION_SCROLL_TO_BOTTOM).map(String::as_str),
+            Some("ctrl+shift+end")
+        );
+
+        let mut settings = AppSettingsFile::default();
+        settings.shortcut_schema = 2;
+        settings
+            .shortcuts
+            .insert(ACTION_SCROLL_TO_TOP.to_string(), "shift+home".to_string());
+        settings
+            .shortcuts
+            .insert(ACTION_SCROLL_TO_BOTTOM.to_string(), "shift+end".to_string());
+        settings
+            .shortcuts
+            .insert(ACTION_FIND.to_string(), "alt+/".to_string());
+
+        assert!(migrate_shortcuts(&mut settings));
+        assert_eq!(settings.shortcut_schema, 3);
+        assert_eq!(
+            settings.shortcuts.get(ACTION_SCROLL_TO_TOP).map(String::as_str),
+            Some("ctrl+shift+home")
+        );
+        assert_eq!(
+            settings.shortcuts.get(ACTION_SCROLL_TO_BOTTOM).map(String::as_str),
+            Some("ctrl+shift+end")
+        );
+        assert_eq!(
+            settings.shortcuts.get(ACTION_FIND).map(String::as_str),
+            Some("alt+/")
+        );
+        assert!(!migrate_shortcuts(&mut settings));
+    }
+
+    #[test]
+    fn test_profile_start_directories_migrate_without_leaking_to_wsl() {
+        let mut settings = AppSettingsFile::default();
+        settings.start_directory = "custom".to_string();
+        settings.custom_start_directory = r"C:\Projects\Atlas".to_string();
+        let json = serde_json::to_string(&settings).unwrap();
+        let mut loaded: AppSettingsFile = serde_json::from_str(&json).unwrap();
+        assert!(loaded.normalize_start_directory());
+        assert_eq!(loaded.start_directory, "home");
+        assert!(loaded.custom_start_directory.is_empty());
+        assert_eq!(
+            loaded.profile_start_directory_for_key("powershell").custom_directory,
+            r"C:\Projects\Atlas"
+        );
+        assert_eq!(loaded.profile_start_directory_for_key("wsl").mode, "home");
+        assert_eq!(loaded.profile_start_directory_for_key("wsl:Ubuntu").mode, "home");
+        // Running migration a second time is a no-op.
+        assert!(!loaded.normalize_start_directory());
+        assert!(loaded.ghost_suggestions);
+        assert!(!loaded.ghost_accept_with_tab);
     }
 }

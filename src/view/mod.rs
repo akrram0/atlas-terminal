@@ -197,6 +197,12 @@ pub struct AtlasView {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_search_query: String,
     pub(crate) settings_search_active: bool,
+    pub(crate) start_dir_focus: FocusHandle,
+    pub(crate) start_dir_profile_key: String,
+    pub(crate) start_dir_draft: String,
+    pub(crate) start_dir_editing: bool,
+    pub(crate) start_dir_select_all: bool,
+    pub(crate) start_dir_picker_open: bool,
     pub(crate) recording_shortcut: Option<String>,
     pub(crate) font_family: String,
     pub(crate) line_height: f32,
@@ -410,6 +416,13 @@ impl AtlasView {
             settings_tab: SettingsTab::from_str_name(&app_settings.last_settings_tab),
             settings_search_query: String::new(),
             settings_search_active: false,
+            start_dir_focus: cx.focus_handle(),
+            start_dir_profile_key: crate::session::Profile::from_name(&user_profile.default_shell)
+                .to_serialized_id(),
+            start_dir_draft: String::new(),
+            start_dir_editing: false,
+            start_dir_select_all: false,
+            start_dir_picker_open: false,
             recording_shortcut: None,
             font_family,
             line_height,
@@ -473,11 +486,8 @@ impl AtlasView {
             restored = view.restore_session(cx);
         }
         if !restored {
-            let startup_cwd = crate::workspace::resolve_start_directory(
-                &view.app_settings.start_directory,
-                initial_dir,
-            );
-            view.new_tab_with_cwd(default_shell_prof, startup_cwd, cx);
+            // Explicit CLI directory wins; otherwise resolve the profile's own startup setting.
+            view.new_tab_with_cwd(default_shell_prof, initial_dir, cx);
         }
         window.focus(&view.focus);
 
@@ -888,10 +898,10 @@ impl AtlasView {
                             }
                         }
 
-                        let fg_map = if !pids.is_empty() {
-                            crate::process::get_foreground_processes(&pids)
+                        let (fg_map, wsl_or_remote_pids) = if !pids.is_empty() {
+                            crate::process::get_foreground_state(&pids)
                         } else {
-                            std::collections::HashMap::new()
+                            (std::collections::HashMap::new(), std::collections::HashSet::new())
                         };
 
                         let mut changed = false;
@@ -906,10 +916,15 @@ impl AtlasView {
                                     let fg = fg_map.get(&pid);
                                     let new_cmd = fg.map(|f| f.display_name.clone());
                                     let new_icon = fg.map(|f| f.icon);
+                                    let is_remote = wsl_or_remote_pids.contains(&pid);
 
-                                    if pane.running_cmd != new_cmd || pane.running_icon != new_icon {
+                                    if pane.running_cmd != new_cmd
+                                        || pane.running_icon != new_icon
+                                        || pane.is_wsl_or_remote_child != is_remote
+                                    {
                                         pane.running_cmd = new_cmd;
                                         pane.running_icon = new_icon;
+                                        pane.is_wsl_or_remote_child = is_remote;
                                         changed = true;
                                     }
                                 }
@@ -999,6 +1014,12 @@ impl AtlasView {
         }
         self.last_island_hud_time = std::time::Instant::now();
         cx.notify();
+    }
+
+    pub(crate) fn elevated_surface(&self, theme: &Theme, boost: f32) -> Rgba {
+        let is_translucent =
+            self.app_settings.blur_enabled && self.opacity < 0.999 && !theme.is_light();
+        theme.elevated_surface(is_translucent, self.opacity, boost)
     }
 
     pub(crate) fn check_settings_reload(&mut self, cx: &mut Context<Self>) {
@@ -1611,6 +1632,7 @@ impl Render for AtlasView {
         // Overlays paint last: each is a dim click-catcher plus its panel, in
         // stacking order (profile menu, palette, rename dialog). The
         // `*_closing` flags drive fade-outs; dismissal tasks unmount them.
+        let viewport_h = f32::from(window.viewport_size().height);
         if self.profile_menu {
             let closing = self.profile_closing;
             root = root.child(overlay_backdrop(
@@ -1622,7 +1644,7 @@ impl Render for AtlasView {
                 },
                 cx,
             ));
-            root = root.child(profile_menu(self, &theme, closing, cx));
+            root = root.child(profile_menu(self, &theme, closing, viewport_h, cx));
         }
         if self.palette_open {
             root = root.child(crate::ui::overlay::overlay_backdrop_with_scrim(
@@ -1634,7 +1656,7 @@ impl Render for AtlasView {
                 },
                 cx,
             ));
-            root = root.child(self.palette(&theme, cx));
+            root = root.child(self.palette(&theme, viewport_h, cx));
         }
         if self.rename_open {
             root = root.child(overlay_backdrop(

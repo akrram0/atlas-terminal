@@ -109,6 +109,15 @@ pub fn to_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Chords that line-editing shells (PSReadLine, readline) bind to core editing
+/// actions; dynamic user shortcuts must not steal them.
+pub(crate) fn is_shell_editing_chord(chord: &str) -> bool {
+    matches!(
+        chord,
+        "ctrl+a" | "ctrl+shift+left" | "ctrl+shift+right" | "shift+home" | "shift+end"
+    )
+}
+
 /// xterm / ECMA-48 modifier code:
 /// 1 = none, 2 = Shift, 3 = Alt, 4 = Shift+Alt, 5 = Ctrl,
 /// 6 = Shift+Ctrl, 7 = Alt+Ctrl, 8 = Shift+Alt+Ctrl.
@@ -356,5 +365,76 @@ mod tests {
             key_char: None,
         };
         assert_eq!(to_bytes(&ks_upper_c, TermMode::empty()), Some(vec![3]));
+    }
+
+    #[test]
+    fn test_psreadline_selection_and_ctrl_a_bytes() {
+        let mut ctrl = Modifiers::default();
+        ctrl.control = true;
+        assert_eq!(
+            to_bytes(
+                &Keystroke {
+                    modifiers: ctrl,
+                    key: "a".to_string(),
+                    key_char: Some("a".to_string()),
+                },
+                TermMode::empty(),
+            ),
+            Some(vec![0x01])
+        );
+
+        let mut shift = Modifiers::default();
+        shift.shift = true;
+        assert_eq!(
+            to_bytes(
+                &Keystroke {
+                    modifiers: shift,
+                    key: "home".to_string(),
+                    key_char: None,
+                },
+                TermMode::empty(),
+            ),
+            Some(b"\x1b[1;2H".to_vec())
+        );
+        assert_eq!(
+            to_bytes(
+                &Keystroke {
+                    modifiers: shift,
+                    key: "end".to_string(),
+                    key_char: None,
+                },
+                TermMode::empty(),
+            ),
+            Some(b"\x1b[1;2F".to_vec())
+        );
+
+        let mut ctrl_shift = Modifiers::default();
+        ctrl_shift.control = true;
+        ctrl_shift.shift = true;
+        assert_eq!(
+            to_bytes(
+                &Keystroke {
+                    modifiers: ctrl_shift,
+                    key: "right".to_string(),
+                    key_char: None,
+                },
+                TermMode::empty(),
+            ),
+            Some(b"\x1b[1;6C".to_vec())
+        );
+
+        for chord in [
+            "ctrl+a",
+            "ctrl+shift+left",
+            "ctrl+shift+right",
+            "shift+home",
+            "shift+end",
+        ] {
+            assert!(is_shell_editing_chord(chord));
+        }
+        assert!(!is_shell_editing_chord("ctrl+shift+home"));
+        assert!(!is_shell_editing_chord("ctrl+shift+end"));
+        assert!(!is_shell_editing_chord("ctrl+home"));
+        assert!(!is_shell_editing_chord("ctrl+end"));
     }
 }

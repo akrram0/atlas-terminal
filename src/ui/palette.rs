@@ -962,11 +962,14 @@ impl AtlasView {
         }
     }
 
-    pub fn palette(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn palette(&self, theme: &Theme, viewport_height: f32, cx: &mut Context<Self>) -> AnyElement {
         let matches = self.palette_matches();
         let closing = self.palette_closing;
         let active_cat = self.palette_category;
         let cat_menu_open = self.palette_category_menu_open;
+        let palette_bg = self.elevated_surface(theme, 0.55);
+        let max_list_h = (viewport_height - 64.0 - 110.0).clamp(100.0, 380.0);
+        let max_cat_h = (viewport_height - 64.0 - 44.0 - 16.0).clamp(100.0, 320.0);
 
         // Category pill button on left
         let cat_btn = div()
@@ -1087,7 +1090,7 @@ impl AtlasView {
             .py(px(8.0))
             .gap(px(4.0))
             .relative()
-            .max_h(px(380.0))
+            .max_h(px(max_list_h))
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll_handle);
 
@@ -1223,12 +1226,14 @@ impl AtlasView {
                 .top(px(44.0))
                 .left(px(12.0))
                 .w(px(170.0))
+                .max_h(px(max_cat_h))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
                 .p(px(6.0))
                 .rounded(px(10.0))
-                .bg(theme.elevated_bg)
+                .bg(palette_bg)
                 .border_1()
                 .border_color(theme.elevated_border)
                 .shadow_xl()
@@ -1249,6 +1254,7 @@ impl AtlasView {
                     .items_center()
                     .justify_between()
                     .h(px(32.0))
+                    .flex_none()
                     .px(px(10.0))
                     .rounded(px(6.0))
                     .cursor_pointer();
@@ -1319,7 +1325,7 @@ impl AtlasView {
                     .flex_col()
                     .relative()
                     .rounded(px(14.0))
-                    .bg(theme.elevated_bg)
+                    .bg(palette_bg)
                     .border_1()
                     .border_color(theme.elevated_border)
                     .shadow_xl()
