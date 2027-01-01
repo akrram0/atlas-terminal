@@ -274,6 +274,24 @@ impl SettingsTab {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileStartDirectory {
+    /// One of "home", "current", or "custom".
+    #[serde(default = "default_start_dir")]
+    pub mode: String,
+    #[serde(default)]
+    pub custom_directory: String,
+}
+
+impl Default for ProfileStartDirectory {
+    fn default() -> Self {
+        Self {
+            mode: default_start_dir(),
+            custom_directory: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettingsFile {
     #[serde(default = "default_theme_mode")]
@@ -323,6 +341,13 @@ pub struct AppSettingsFile {
     pub default_shell: String,
     #[serde(default = "default_start_dir")]
     pub start_directory: String,
+    /// Legacy shared fields, kept for migration of older settings.json files.
+    /// Runtime startup resolution only reads `profile_start_directories`.
+    #[serde(default)]
+    pub custom_start_directory: String,
+    /// Independent startup directory settings keyed by `Profile::to_serialized_id()`.
+    #[serde(default)]
+    pub profile_start_directories: HashMap<String, ProfileStartDirectory>,
     #[serde(default = "default_scrollback")]
     pub scrollback_lines: usize,
     #[serde(default = "default_confirm_close")]
@@ -511,6 +536,8 @@ impl Default for AppSettingsFile {
             shortcuts: default_shortcuts(),
             default_shell: default_shell(),
             start_directory: default_start_dir(),
+            custom_start_directory: String::new(),
+            profile_start_directories: HashMap::new(),
             scrollback_lines: default_scrollback(),
             confirm_close_process: default_confirm_close(),
             copy_on_select: default_copy_on_select(),
@@ -538,6 +565,79 @@ impl Default for AppSettingsFile {
     }
 }
 
+impl AppSettingsFile {
+    /// Normalize per-profile settings and perform a one-time migration from the
+    /// legacy shared fields. Legacy custom paths are copied only to Windows
+    /// profiles (never to WSL) and then the shared fields are neutralized.
+    pub fn normalize_start_directory(&mut self) {
+        for entry in self.profile_start_directories.values_mut() {
+            normalize_profile_start_mode(&mut entry.mode);
+        }
+
+        let raw = self.start_directory.trim();
+        let legacy_mode = match raw.to_ascii_lowercase().as_str() {
+            "current" => "current".to_string(),
+            "custom" => "custom".to_string(),
+            "home" | "" => default_start_dir(),
+            _ => "custom".to_string(),
+        };
+        let legacy_custom = if legacy_mode == "custom" && !raw.eq_ignore_ascii_case("custom") {
+            raw.to_string()
+        } else {
+            self.custom_start_directory.trim().to_string()
+        };
+
+        self.start_directory = default_start_dir();
+        self.custom_start_directory.clear();
+
+        if self.profile_start_directories.is_empty()
+            && (legacy_mode != default_start_dir() || !legacy_custom.is_empty())
+        {
+            let legacy_entry = ProfileStartDirectory {
+                mode: legacy_mode,
+                custom_directory: legacy_custom,
+            };
+            for key in [
+                "powershell",
+                "pwsh",
+                "cmd",
+                "gitbash",
+                "opencode",
+                "claude",
+                "antigravity",
+            ] {
+                self.profile_start_directories
+                    .insert(key.to_string(), legacy_entry.clone());
+            }
+        }
+    }
+
+    pub fn profile_start_directory_for_key(&self, key: &str) -> ProfileStartDirectory {
+        self.profile_start_directories
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_profile_start_directory_for_key(
+        &mut self,
+        key: &str,
+        entry: ProfileStartDirectory,
+    ) {
+        let mut entry = entry;
+        normalize_profile_start_mode(&mut entry.mode);
+        self.profile_start_directories.insert(key.to_string(), entry);
+    }
+}
+
+fn normalize_profile_start_mode(mode: &mut String) {
+    *mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "current" => "current".to_string(),
+        "custom" => "custom".to_string(),
+        _ => default_start_dir(),
+    };
+}
+
 pub fn load_app_settings() -> AppSettingsFile {
     let base = crate::user_data_dir();
     let settings_path = base.join("settings.json");
@@ -548,6 +648,7 @@ pub fn load_app_settings() -> AppSettingsFile {
 
     if let Ok(content) = content {
         if let Ok(mut s) = serde_json::from_str::<AppSettingsFile>(&content) {
+            s.normalize_start_directory();
             if s.theme_dark.is_empty() {
                 s.theme_dark = default_theme_dark();
             }
@@ -627,6 +728,66 @@ mod tests {
         assert_eq!(loaded.theme_light, "solarized");
         assert_eq!(loaded.theme, "atlas");
         assert_eq!(loaded.scrollbar_mode, "always");
+        assert_eq!(loaded.start_directory, "home");
+        assert!(loaded.custom_start_directory.is_empty());
+        assert!(loaded.profile_start_directories.is_empty());
+    }
+
+    #[test]
+    fn test_profile_start_directories_are_independent_and_migrate_without_wsl() {
+        let mut settings = AppSettingsFile::default();
+        settings.start_directory = "custom".to_string();
+        settings.custom_start_directory = r"C:\Projects\Atlas".to_string();
+        let json = serde_json::to_string(&settings).unwrap();
+        let mut loaded: AppSettingsFile = serde_json::from_str(&json).unwrap();
+        loaded.normalize_start_directory();
+
+        // Legacy shared fields are neutralized after one-time migration.
+        assert_eq!(loaded.start_directory, "home");
+        assert!(loaded.custom_start_directory.is_empty());
+        assert_eq!(
+            loaded.profile_start_directory_for_key("powershell").custom_directory,
+            r"C:\Projects\Atlas"
+        );
+        // WSL never receives a Windows custom startup directory.
+        assert_eq!(
+            loaded.profile_start_directory_for_key("wsl").mode,
+            "home"
+        );
+        assert_eq!(
+            loaded.profile_start_directory_for_key("wsl:Ubuntu").mode,
+            "home"
+        );
+
+        // Editing one profile leaves every other profile untouched.
+        let mut cmd_entry = loaded.profile_start_directory_for_key("cmd");
+        cmd_entry.mode = "custom".to_string();
+        cmd_entry.custom_directory = r"D:\CmdOnly".to_string();
+        loaded.set_profile_start_directory_for_key("cmd", cmd_entry);
+
+        assert_eq!(
+            loaded.profile_start_directory_for_key("powershell").custom_directory,
+            r"C:\Projects\Atlas"
+        );
+        assert_eq!(
+            loaded.profile_start_directory_for_key("cmd").custom_directory,
+            r"D:\CmdOnly"
+        );
+        assert_eq!(
+            loaded.profile_start_directory_for_key("pwsh").custom_directory,
+            r"C:\Projects\Atlas"
+        );
+
+        // Already-migrated settings ignore legacy shared fields entirely.
+        let mut legacy_again = loaded.clone();
+        legacy_again.start_directory = "custom".to_string();
+        legacy_again.custom_start_directory = r"E:\Shared".to_string();
+        legacy_again.normalize_start_directory();
+        assert_eq!(
+            legacy_again.profile_start_directory_for_key("powershell").custom_directory,
+            r"C:\Projects\Atlas"
+        );
+        assert_eq!(legacy_again.start_directory, "home");
     }
 
     #[test]

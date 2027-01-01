@@ -338,6 +338,53 @@ pub fn trim_working_set() {
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
 
+/// Linux-side startup location for a WSL session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WslStartDir {
+    /// The Linux user's `$HOME` (never Windows `%USERPROFILE%` or `/mnt/c/...`).
+    Home,
+    /// A Linux path (including `/mnt/...`) or a `~/...` shorthand.
+    Directory(String),
+}
+
+/// Build extra `wsl.exe` argv entries for a WSL start directory.
+///
+/// `wsl.exe --cd ~` is treated as a literal directory name by WSL rather than
+/// expanded to `$HOME`, so Home (and `~/...`) launches a small `/bin/sh` wrapper
+/// that cds using Linux `$HOME` and then `exec`s the user's login shell.
+/// Relative `~/...` paths are passed as a positional argv item (`$1`), never
+/// interpolated into the shell script text.
+pub fn wsl_launch_args(start: &WslStartDir) -> Vec<String> {
+    let home_script = r#"cd "$HOME" || cd /; exec "${SHELL:-/bin/sh}" -l"#.to_string();
+    match start {
+        WslStartDir::Home => vec![
+            "--cd".into(),
+            "/".into(),
+            "-e".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            home_script,
+        ],
+        WslStartDir::Directory(path) if path == "~" => wsl_launch_args(&WslStartDir::Home),
+        WslStartDir::Directory(path) => {
+            if let Some(rest) = path.strip_prefix("~/") {
+                vec![
+                    "--cd".into(),
+                    "/".into(),
+                    "-e".into(),
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    r#"cd "$HOME/$1" 2>/dev/null || cd "$HOME"; exec "${SHELL:-/bin/sh}" -l"#.into(),
+                    "atlas-wsl-start".into(),
+                    rest.to_string(),
+                ]
+            } else {
+                vec!["--cd".into(), path.clone()]
+            }
+        }
+    }
+}
+
 pub struct Session {
     pub term: Term<EventProxy>,
     pub parser: Processor,
@@ -391,6 +438,7 @@ impl Session {
         cwd: Option<PathBuf>,
         profile: Profile,
         scrollback_lines: usize,
+        wsl_cd: Option<WslStartDir>,
     ) -> anyhow::Result<(Session, Receiver<SessionMsg>)> {
         let pty_system = native_pty_system();
         let pixel_width = (cols as f32 * 8.0).round() as u16;
@@ -417,6 +465,25 @@ impl Session {
             agy_path = crate::discovery::find_tool_in_system("agy")
                 .or_else(|| crate::discovery::find_tool_in_system("antigravity"));
         }
+
+        // Prefer explicit Linux-side WSL start directories over the Windows cwd
+        // of wsl.exe. Linux `~` values use the $HOME wrapper built above.
+        let effective_wsl_cd = if matches!(profile, Profile::Wsl | Profile::WslDistro(_)) {
+            wsl_cd.or_else(|| {
+                cwd.as_ref().and_then(|dir| {
+                    let s = dir.to_string_lossy().replace('\\', "/");
+                    if s == "~" {
+                        Some(WslStartDir::Home)
+                    } else if s.starts_with('/') || s.starts_with("~/") {
+                        Some(WslStartDir::Directory(s))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
 
         let candidates_vec: Vec<String> = match &profile {
             Profile::PowerShell | Profile::Pwsh => vec!["pwsh".into(), "powershell.exe".into()],
@@ -608,6 +675,11 @@ impl Session {
                     }
                 }
             }
+            if let Some(start) = effective_wsl_cd.as_ref() {
+                for arg in wsl_launch_args(start) {
+                    cmd.arg(arg);
+                }
+            }
             // Ensure package manager bins and developer tools are discoverable
             if let Ok(exe) = std::env::current_exe() {
                 cmd.env("ATLAS_EXE", &exe);
@@ -660,9 +732,11 @@ impl Session {
                 }
                 cmd.env("WSLENV", wsl_env);
             }
-            if let Some(dir) = cwd.as_ref() {
-                if dir.is_dir() {
-                    cmd.cwd(dir.clone());
+            if effective_wsl_cd.is_none() {
+                if let Some(dir) = cwd.as_ref() {
+                    if dir.is_dir() {
+                        cmd.cwd(dir.clone());
+                    }
                 }
             }
             match slave.spawn_command(cmd) {
@@ -1013,6 +1087,29 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use alacritty_terminal::index::{Column, Line};
+
+    #[test]
+    fn test_wsl_launch_args_handles_home_tilde_and_absolute_paths_safely() {
+        let home = wsl_launch_args(&WslStartDir::Home);
+        assert!(home.windows(2).any(|w| w[0] == "-e" && w[1] == "/bin/sh"));
+        assert_eq!(home.first().map(String::as_str), Some("--cd"));
+        assert_eq!(wsl_launch_args(&WslStartDir::Directory("~".into())), home);
+
+        let tilde = wsl_launch_args(&WslStartDir::Directory(
+            "~/my dir; touch pwned".to_string(),
+        ));
+        // User input is appended as positional $1, never interpolated into sh -c script.
+        assert_eq!(
+            tilde.last().map(String::as_str),
+            Some("my dir; touch pwned")
+        );
+        assert!(!tilde[5].contains("touch pwned"));
+
+        assert_eq!(
+            wsl_launch_args(&WslStartDir::Directory("/mnt/c/Projects".to_string())),
+            vec!["--cd".to_string(), "/mnt/c/Projects".to_string()]
+        );
+    }
 
     #[test]
     fn test_resize_data_loss_prevention_logic() {

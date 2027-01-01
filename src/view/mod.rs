@@ -197,6 +197,12 @@ pub struct AtlasView {
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_search_query: String,
     pub(crate) settings_search_active: bool,
+    pub(crate) start_dir_focus: FocusHandle,
+    pub(crate) start_dir_profile_key: String,
+    pub(crate) start_dir_draft: String,
+    pub(crate) start_dir_editing: bool,
+    pub(crate) start_dir_select_all: bool,
+    pub(crate) start_dir_picker_open: bool,
     pub(crate) recording_shortcut: Option<String>,
     pub(crate) font_family: String,
     pub(crate) line_height: f32,
@@ -410,6 +416,13 @@ impl AtlasView {
             settings_tab: SettingsTab::from_str_name(&app_settings.last_settings_tab),
             settings_search_query: String::new(),
             settings_search_active: false,
+            start_dir_focus: cx.focus_handle(),
+            start_dir_profile_key: crate::session::Profile::from_name(&user_profile.default_shell)
+                .to_serialized_id(),
+            start_dir_draft: String::new(),
+            start_dir_editing: false,
+            start_dir_select_all: false,
+            start_dir_picker_open: false,
             recording_shortcut: None,
             font_family,
             line_height,
@@ -473,11 +486,9 @@ impl AtlasView {
             restored = view.restore_session(cx);
         }
         if !restored {
-            let startup_cwd = crate::workspace::resolve_start_directory(
-                &view.app_settings.start_directory,
-                initial_dir,
-            );
-            view.new_tab_with_cwd(default_shell_prof, startup_cwd, cx);
+            // Explicit CLI folder arguments win; otherwise new_tab_with_cwd
+            // resolves the selected Profile's own independent startup setting.
+            view.new_tab_with_cwd(default_shell_prof, initial_dir, cx);
         }
         window.focus(&view.focus);
 
