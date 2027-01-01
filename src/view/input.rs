@@ -1144,19 +1144,35 @@ impl AtlasView {
             }
         }
 
-        // App-level chords (swallowed so they never leak into the shell).
-        // Shell editing chords are excluded above and forwarded to the PTY.
+        // App-level chords; unmatched Ctrl+Shift chords fall through to the PTY
+        // so PSReadLine/xterm sequences (e.g. Ctrl+Shift+Left/Right) keep working.
         if !shell_editing && modifiers.control && modifiers.shift {
             match key {
-                "t" => self.next_theme(cx),
-                "l" => self.toggle_theme(cx),
+                "t" => {
+                    self.next_theme(cx);
+                    return;
+                }
+                "l" => {
+                    self.toggle_theme(cx);
+                    return;
+                }
                 "m" => {
                     self.toggle_maximize(cx);
                     self.focus_main(window);
+                    return;
                 }
-                "p" => self.open_palette(window, cx),
-                "o" => self.open_buffer_urls(window, cx),
-                "a" => self.select_all_viewport(cx),
+                "p" => {
+                    self.open_palette(window, cx);
+                    return;
+                }
+                "o" => {
+                    self.open_buffer_urls(window, cx);
+                    return;
+                }
+                "a" => {
+                    self.select_all_viewport(cx);
+                    return;
+                }
                 "arrowup" | "up" => {
                     self.scroll(1);
                     cx.notify();
@@ -1179,7 +1195,6 @@ impl AtlasView {
                 }
                 _ => {}
             }
-            return;
         }
 
         if !shell_editing && modifiers.shift && !modifiers.control && !modifiers.alt {
@@ -1208,11 +1223,17 @@ impl AtlasView {
         }
 
 
-        // Ghost text acceptance: Right Arrow, Tab, or End accepts the active inline suggestion
-        if !shell_editing
+        // Ghost text acceptance: unmodified Right Arrow / End (and optionally Tab).
+        // Never steal Shift+Right / Shift+End line selection or Tab when disabled.
+        let accept_key = key == "arrowright"
+            || key == "right"
+            || key == "end"
+            || (self.app_settings.ghost_accept_with_tab && key == "tab");
+        if self.app_settings.ghost_suggestions
             && !modifiers.control
             && !modifiers.alt
-            && (key == "arrowright" || key == "right" || key == "tab" || key == "end")
+            && !modifiers.shift
+            && accept_key
         {
             let ghost_opt = self.active_ghost_suggestion.borrow_mut().take();
             if let Some(ghost) = ghost_opt {

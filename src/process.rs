@@ -179,16 +179,17 @@ mod imp {
         }
     }
 
-    /// Find the active foreground process for each queried shell PID.
-    pub fn get_foreground_processes(shell_pids: &[u32]) -> HashMap<u32, ForegroundProcess> {
+    /// Find active foreground processes and identify shells running nested WSL/SSH sessions.
+    pub fn get_foreground_state(shell_pids: &[u32]) -> (HashMap<u32, ForegroundProcess>, HashSet<u32>) {
         let mut results = HashMap::new();
+        let mut remote_or_wsl = HashSet::new();
         if shell_pids.is_empty() {
-            return results;
+            return (results, remote_or_wsl);
         }
 
         let procs = snapshot_processes();
         if procs.is_empty() {
-            return results;
+            return (results, remote_or_wsl);
         }
 
         // Build parent -> children map
@@ -209,6 +210,9 @@ mod imp {
                 if let Some(children) = children_map.get(&parent) {
                     for child in children {
                         let name_lower = child.exe.to_ascii_lowercase();
+                        if matches!(name_lower.as_str(), "wsl.exe" | "wslhost.exe" | "ssh.exe") {
+                            remote_or_wsl.insert(shell_pid);
+                        }
                         if !is_auxiliary(&name_lower) {
                             non_aux_descendants.push(child);
                             queue.push(child.pid);
@@ -256,21 +260,30 @@ mod imp {
             }
         }
 
-        results
+        (results, remote_or_wsl)
+    }
+
+    /// Find the active foreground process for each queried shell PID.
+    pub fn get_foreground_processes(shell_pids: &[u32]) -> HashMap<u32, ForegroundProcess> {
+        get_foreground_state(shell_pids).0
     }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use super::ForegroundProcess;
+
+    pub fn get_foreground_state(_shell_pids: &[u32]) -> (HashMap<u32, ForegroundProcess>, HashSet<u32>) {
+        (HashMap::new(), HashSet::new())
+    }
 
     pub fn get_foreground_processes(_shell_pids: &[u32]) -> HashMap<u32, ForegroundProcess> {
         HashMap::new()
     }
 }
 
-pub use imp::get_foreground_processes;
+pub use imp::{get_foreground_processes, get_foreground_state};
 
 #[cfg(test)]
 mod tests {

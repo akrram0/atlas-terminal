@@ -430,6 +430,14 @@ const COMMON_CLI_COMMANDS: &[&str] = &[
 ];
 
 pub fn predict_ghost_suggestion(line_before_cursor: &str, current_dir: Option<&Path>) -> Option<String> {
+    // Never predict Windows paths or frecency history inside Linux/WSL sessions.
+    if let Some(cwd) = current_dir {
+        let s = cwd.to_string_lossy();
+        if s.starts_with('/') || s == "~" || s.starts_with("~/") || s.starts_with("~\\") {
+            return None;
+        }
+    }
+
     let cmd_input = strip_shell_prompt(line_before_cursor);
     if cmd_input.is_empty() {
         return None;
@@ -658,6 +666,11 @@ mod tests {
         // Tool subcommand completion
         assert_eq!(predict_ghost_suggestion("ip a", Some(&temp)), Some("ddr".to_string()));
         assert_eq!(predict_ghost_suggestion("atl", Some(&temp)), Some("as".to_string()));
+
+        // Never leak Windows predictions when cwd is a Linux/WSL path
+        assert_eq!(predict_ghost_suggestion("cd co", Some(Path::new("/home/user"))), None);
+        assert_eq!(predict_ghost_suggestion("cd co", Some(Path::new("~"))), None);
+        assert_eq!(predict_ghost_suggestion("cd co", Some(Path::new("~/projects"))), None);
 
         let _ = fs::remove_dir_all(temp);
     }

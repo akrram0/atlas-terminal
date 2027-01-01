@@ -1,4 +1,4 @@
-//! Keystroke -> PTY bytes.
+﻿//! Keystroke -> PTY bytes.
 //!
 //! Pure function; no gpui state beyond the `Keystroke` value. The view calls
 //! this after handling app-level shortcuts, so anything returned here goes
@@ -14,7 +14,7 @@ use gpui::Keystroke;
 pub fn to_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     let modifiers = &ks.modifiers;
     if modifiers.platform {
-        return None; // Windows key — leave it to the OS.
+        return None; // Windows key â€” leave it to the OS.
     }
 
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
@@ -26,7 +26,7 @@ pub fn to_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "backspace" => vec![0x7f],
         "escape" | "esc" => vec![0x1b],
         // gpui never fills `key_char` for the space bar (VK_SPACE lives in its
-        // "immutable keys" table), so forward it here — Ctrl+Space stays in
+        // "immutable keys" table), so forward it here â€” Ctrl+Space stays in
         // the control-chord arm below (0x00).
         "space" if !modifiers.control => vec![b' '],
         "tab" if modifiers.shift => vec![0x1b, b'[', b'Z'], // CBT
@@ -441,6 +441,8 @@ mod tests {
             "ctrl+shift+down",
             "ctrl+home",
             "ctrl+end",
+            "ctrl+shift+home",
+            "ctrl+shift+end",
             "shift+pageup",
         ] {
             assert!(

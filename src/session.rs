@@ -1,4 +1,4 @@
-//! PTY session: portable-pty + alacritty_terminal.
+﻿//! PTY session: portable-pty + alacritty_terminal.
 //!
 //! One `Session` per tab. The reader thread owns the PTY read side and pushes
 //! bytes into an async channel; the UI task drains it and feeds the terminal
@@ -92,10 +92,10 @@ pub enum Profile {
     Pwsh,
     /// Command Prompt (`cmd.exe`).
     Cmd,
-    /// `wsl.exe` — the default distro's login shell via Windows Subsystem for
+    /// `wsl.exe` â€” the default distro's login shell via Windows Subsystem for
     /// Linux. The ConPTY path is identical; wsl.exe maps the Windows cwd.
     Wsl,
-    /// `wsl.exe -d <distro>` — a specific registered WSL distro.
+    /// `wsl.exe -d <distro>` â€” a specific registered WSL distro.
     WslDistro(String),
     /// Git for Windows bash.
     GitBash,
@@ -107,6 +107,8 @@ pub enum Profile {
     Antigravity,
     /// Custom tool session.
     CustomTool { name: String, path: String },
+    /// Manually configured or imported profile (e.g. from Windows Terminal).
+    Custom(crate::discovery::CustomProfile),
 }
 
 impl Profile {
@@ -121,6 +123,7 @@ impl Profile {
             Profile::Claude => "claude",
             Profile::Antigravity => "antigravity",
             Profile::CustomTool { .. } => "tool",
+            Profile::Custom(_) => "custom",
         }
     }
 
@@ -136,6 +139,7 @@ impl Profile {
             Profile::Claude => "claude".to_string(),
             Profile::Antigravity => "antigravity".to_string(),
             Profile::CustomTool { name, .. } => format!("tool:{name}"),
+            Profile::Custom(cp) => format!("custom:{}", cp.id),
         }
     }
 
@@ -467,7 +471,7 @@ impl Session {
         }
 
         // Prefer explicit Linux-side WSL start directories over the Windows cwd
-        // of wsl.exe. Linux `~` values use the $HOME wrapper built above.
+        // of wsl.exe. Linux `~` values use the `$HOME` wrapper built above.
         let effective_wsl_cd = if matches!(profile, Profile::Wsl | Profile::WslDistro(_)) {
             wsl_cd.or_else(|| {
                 cwd.as_ref().and_then(|dir| {
@@ -547,6 +551,7 @@ impl Session {
                     vec![path.clone()]
                 }
             }
+            Profile::Custom(cp) => vec![cp.path.clone()],
         };
         let mut child: Option<Box<dyn Child + Send + Sync>> = None;
         let mut shell_used = candidates_vec.last().cloned().unwrap_or_else(|| "powershell.exe".into());
@@ -674,6 +679,11 @@ impl Session {
                         cmd.arg(path);
                     }
                 }
+                Profile::Custom(cp) => {
+                    for arg in &cp.args {
+                        cmd.arg(arg);
+                    }
+                }
             }
             if let Some(start) = effective_wsl_cd.as_ref() {
                 for arg in wsl_launch_args(start) {
@@ -717,7 +727,7 @@ impl Session {
                 // identity at all (TERM_PROGRAM is what they report).
                 let mut wsl_env = std::env::var("WSLENV").unwrap_or_default();
                 for var in ["TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "TERM", "ATLAS_EXE", "ATLAS_DIR"] {
-                    // Already listed, with or without a WSLENV flag (`/p`, `/u`…).
+                    // Already listed, with or without a WSLENV flag (`/p`, `/u`â€¦).
                     let listed = wsl_env
                         .split(':')
                         .any(|entry| entry.split('/').next() == Some(var));
@@ -947,7 +957,7 @@ impl Session {
     /// pseudo-console is retried until it accepts the size: ConPTY can
     /// transiently reject a resize (e.g. while the shell is still starting),
     /// and a resize dropped here desyncs the child's idea of the grid from
-    /// ours — output then wraps at the stale width while the UI shows the
+    /// ours â€” output then wraps at the stale width while the UI shows the
     /// new one. `prepaint` calls this every frame, so a failed resize heals
     /// on the next paint.
     pub fn resize(&mut self, cols: usize, rows: usize, cell_width: f32, cell_height: f32) {
@@ -1189,5 +1199,21 @@ mod tests {
         let cell_0 = term.grid()[Line(0)][Column(0)].c;
         let orig_0 = saved_screen[0][Column(0)].c;
         assert_eq!(cell_0, orig_0, "Top line content must be preserved");
+    }
+
+    #[test]
+    fn test_wsl_launch_args_positional_safety() {
+        let home = wsl_launch_args(&WslStartDir::Home);
+        assert!(home.windows(2).any(|w| w[0] == "-e" && w[1] == "/bin/sh"));
+        assert_eq!(wsl_launch_args(&WslStartDir::Directory("~".into())), home);
+
+        let tilde = wsl_launch_args(&WslStartDir::Directory("~/dir; echo pwned".into()));
+        assert_eq!(tilde.last().map(String::as_str), Some("dir; echo pwned"));
+        assert!(!tilde[5].contains("echo pwned"));
+
+        assert_eq!(
+            wsl_launch_args(&WslStartDir::Directory("/mnt/c/Projects".into())),
+            vec!["--cd".to_string(), "/mnt/c/Projects".to_string()]
+        );
     }
 }

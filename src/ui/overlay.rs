@@ -106,7 +106,13 @@ pub fn caption_spacer(slot: usize) -> impl IntoElement {
 }
 
 /// Unified Launch & Action Menu anchored under the left-side ( + │ ▾ ) capsule.
-pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Context<AtlasView>) -> AnyElement {
+pub fn profile_menu(
+    view: &AtlasView,
+    theme: &Theme,
+    closing: bool,
+    viewport_height: f32,
+    cx: &mut Context<AtlasView>,
+) -> AnyElement {
     let mut shell_items: Vec<(String, Profile, &'static str)> = Vec::new();
     for s in &view.user_profile.shells {
         let prof = Profile::from_name(&s.id);
@@ -152,42 +158,64 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
         tool_items.push((t.title.clone(), prof, icon));
     }
 
+    let mut custom_items: Vec<(String, Profile, &'static str)> = Vec::new();
+    for cp in &view.user_profile.custom_profiles {
+        let prof = Profile::Custom(cp.clone());
+        let icon = match cp.icon.as_str() {
+            icons::POWERSHELL => icons::POWERSHELL,
+            icons::CMD => icons::CMD,
+            icons::GIT => icons::GIT,
+            icons::UBUNTU => icons::UBUNTU,
+            icons::ARCH => icons::ARCH,
+            icons::DEBIAN => icons::DEBIAN,
+            icons::KALI => icons::KALI,
+            icons::FEDORA => icons::FEDORA,
+            icons::ALPINE => icons::ALPINE,
+            icons::LINUX => icons::LINUX,
+            _ => icons::TERMINAL,
+        };
+        custom_items.push((cp.title.clone(), prof, icon));
+    }
+
     let item_hover = theme.card_hover;
     let zoomed = crate::rounded_corners::is_zoomed();
-    let (menu_top, menu_left) = {
+    let (menu_top_f32, menu_left_f32) = {
         let is_top_tab_mode = view.app_settings.tab_bar_position == "top";
         let is_sidebar_mode = view.app_settings.tab_bar_position == "sidebar";
         let sidebar_mode = view.sidebar_mode;
         if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Expanded {
-            (px(38.0), px(12.0))
+            (38.0, 12.0)
         } else if is_sidebar_mode && sidebar_mode == crate::view::sidebar::SidebarMode::Compact {
-            (px(72.0), px(48.0))
+            (72.0, 48.0)
         } else if is_top_tab_mode {
-            (if zoomed { px(52.0) } else { px(44.0) }, if zoomed { px(18.0) } else { px(12.0) })
+            (if zoomed { 52.0 } else { 44.0 }, if zoomed { 18.0 } else { 12.0 })
         } else {
-            (px(34.0), px(12.0))
+            (34.0, 12.0)
         }
     };
+    let max_menu_h = (viewport_height - menu_top_f32 - 12.0).clamp(120.0, 560.0);
+    let menu_bg = view.elevated_surface(theme, 0.52);
     let mut menu = div()
         .id(ElementId::named_usize("launch-menu-dropdown", 0))
         .absolute()
-        .top(menu_top)
-        .left(menu_left)
+        .top(px(menu_top_f32))
+        .left(px(menu_left_f32))
         .w(px(256.0))
-        .max_h(px(490.0))
+        .max_h(px(max_menu_h))
         .overflow_y_scroll()
         .flex()
         .flex_col()
         .p(px(6.0))
         .gap(px(2.0))
         .rounded(px(10.0))
-        .bg(theme.elevated_bg)
+        .bg(menu_bg)
         .border_1()
         .border_color(theme.elevated_border)
         .shadow_xl();
 
     let make_header = |title: &'static str| {
         div()
+            .flex_none()
             .px(px(8.0))
             .pt(px(6.0))
             .pb(px(2.0))
@@ -199,6 +227,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
 
     let make_divider = || {
         div()
+            .flex_none()
             .h(px(1.0))
             .my(px(3.0))
             .bg(theme.hairline)
@@ -211,6 +240,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
         menu = menu.child(
             div()
                 .id(ElementId::named_usize("profile-shell-item", index))
+                .flex_none()
                 .h(px(32.0))
                 .px(px(8.0))
                 .flex()
@@ -247,6 +277,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
             menu = menu.child(
                 div()
                     .id(ElementId::named_usize("profile-wsl-item", index))
+                    .flex_none()
                     .h(px(32.0))
                     .px(px(8.0))
                     .flex()
@@ -288,6 +319,49 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
             menu = menu.child(
                 div()
                     .id(ElementId::named_usize("profile-tool-item", index))
+                    .flex_none()
+                    .h(px(32.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(item_hover))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icons::icon(icon).size(px(15.0)).text_color(theme.chrome_fg)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(theme.chrome_fg_active)
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                        view.new_tab(profile.clone(), cx);
+                        view.dismiss_profile(cx);
+                        window.focus(&view.focus);
+                    })),
+            );
+        }
+    }
+
+    // --- Section 2b: Custom & Imported Profiles ---
+    if !custom_items.is_empty() {
+        menu = menu.child(make_divider());
+        menu = menu.child(make_header("CUSTOM & IMPORTED"));
+
+        for (index, (label, profile, icon)) in custom_items.into_iter().enumerate() {
+            menu = menu.child(
+                div()
+                    .id(ElementId::named_usize("profile-custom-item", index))
+                    .flex_none()
                     .h(px(32.0))
                     .px(px(8.0))
                     .flex()
@@ -328,6 +402,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
     menu = menu.child(
         div()
             .id(ElementId::named_usize("menu-item-new-window", 0))
+            .flex_none()
             .h(px(32.0))
             .px(px(8.0))
             .flex()
@@ -377,6 +452,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
     menu = menu.child(
         div()
             .id(ElementId::named_usize("menu-item-rescan", 0))
+            .flex_none()
             .h(px(32.0))
             .px(px(8.0))
             .flex()
@@ -410,6 +486,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
     menu = menu.child(
         div()
             .id(ElementId::named_usize("menu-item-settings", 0))
+            .flex_none()
             .h(px(32.0))
             .px(px(8.0))
             .flex()
@@ -463,6 +540,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
     menu = menu.child(
         div()
             .id(ElementId::named_usize("menu-item-updates", 0))
+            .flex_none()
             .h(px(32.0))
             .px(px(8.0))
             .flex()
@@ -496,6 +574,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
     menu = menu.child(
         div()
             .id(ElementId::named_usize("menu-item-palette", 0))
+            .flex_none()
             .h(px(32.0))
             .px(px(8.0))
             .flex()
@@ -551,7 +630,7 @@ pub fn profile_menu(view: &AtlasView, theme: &Theme, closing: bool, cx: &mut Con
         .with_easing(ease_apple_snappy),
         move |el, delta| {
             let t = if closing { 1.0 - delta } else { delta };
-            el.opacity(t).top(px(40.0 - 6.0 * (1.0 - t)))
+            el.opacity(t).top(px(menu_top_f32 - 6.0 * (1.0 - t)))
         },
     )
     .into_any_element()

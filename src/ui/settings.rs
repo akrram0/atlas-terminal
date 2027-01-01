@@ -316,12 +316,13 @@ impl AtlasView {
         let sc_nav_active_fg = if is_dark { rgb(0xFFFFFF) } else { rgb(0x0F172A) };
         let sc_nav_active_bg = if is_dark { rgba(0xFFFFFF18) } else { rgba(0x00000012) };
 
+        let card_bg = self.elevated_surface(theme, 0.22);
         let card = || {
             div()
                 .flex()
                 .flex_col()
                 .rounded(px(10.0))
-                .bg(theme.elevated_bg)
+                .bg(card_bg)
                 .border_1()
                 .border_color(theme.elevated_border)
                 .w(relative(1.0))
@@ -1925,6 +1926,12 @@ impl AtlasView {
             .iter()
             .any(|(k, _, _)| k == &self.start_dir_profile_key)
         {
+        for cp in &self.user_profile.custom_profiles {
+            let key = format!("custom:{}", cp.id);
+            if !start_profile_options.iter().any(|(k, _, _)| k == &key) {
+                start_profile_options.push((key, cp.title.clone(), icons::TERMINAL));
+            }
+        }
             self.start_dir_profile_key.clone()
         } else {
             let default_key = self.get_default_profile().to_serialized_id();
@@ -2445,6 +2452,33 @@ impl AtlasView {
             None
         };
 
+        let ghost_toggle_ctrl = toggle_pill(
+            383,
+            self.app_settings.ghost_suggestions,
+            theme,
+            |view, cx| {
+                view.app_settings.ghost_suggestions = !view.app_settings.ghost_suggestions;
+                if !view.app_settings.ghost_suggestions {
+                    *view.active_ghost_suggestion.borrow_mut() = None;
+                }
+                view.sync_and_save_settings();
+                cx.notify();
+            },
+            cx,
+        );
+
+        let ghost_tab_ctrl = toggle_pill(
+            384,
+            self.app_settings.ghost_accept_with_tab,
+            theme,
+            |view, cx| {
+                view.app_settings.ghost_accept_with_tab = !view.app_settings.ghost_accept_with_tab;
+                view.sync_and_save_settings();
+                cx.notify();
+            },
+            cx,
+        );
+
         let confirm_close_ctrl = toggle_pill(
             340,
             self.app_settings.confirm_close_process,
@@ -2678,6 +2712,28 @@ impl AtlasView {
             cx,
         );
 
+        let import_wt_btn = pill_button(
+            "Import from Windows Terminal".to_string(),
+            388,
+            false,
+            theme,
+            |view, cx| {
+                view.import_windows_terminal_profiles(cx);
+            },
+            cx,
+        );
+
+        let import_wt_btn_updates = pill_button(
+            "Import Profiles".to_string(),
+            389,
+            false,
+            theme,
+            |view, cx| {
+                view.import_windows_terminal_profiles(cx);
+            },
+            cx,
+        );
+
         let general_view = div()
             .flex()
             .flex_col()
@@ -2692,7 +2748,15 @@ impl AtlasView {
                             .justify_between()
                             .pr(px(14.0))
                             .child(section_header("DEFAULT SHELL & ENVIRONMENT"))
-                            .child(rescan_shells_btn),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(import_wt_btn)
+                                    .child(rescan_shells_btn),
+                            ),
                     )
                     .child(shell_cards),
             )
@@ -2703,6 +2767,12 @@ impl AtlasView {
                     .child(per_profile_dir_section)
                     .children(custom_dir_editor)
                     .child(setting_row("Startup Fastfetch Banner", Some("Display zero-latency hardware specs card automatically when opening the terminal"), startup_banner_ctrl, true)),
+            )
+            .child(
+                card()
+                    .child(section_header("AUTOCOMPLETE & SHELL INPUT"))
+                    .child(setting_row("Inline Ghost Suggestions", Some("Predict local Windows directories and commands (automatically disabled in WSL/SSH)"), ghost_toggle_ctrl, false))
+                    .child(setting_row("Accept Ghost Text with Tab", Some("Off by default so Tab always runs your shell's real completion; Right Arrow / End still accept"), ghost_tab_ctrl, true)),
             )
             .child(
                 card()
@@ -2753,7 +2823,8 @@ impl AtlasView {
                 let mut config_card = card()
                     .child(section_header("CONFIGURATION & PROMPT FILES"))
                     .child(setting_row("Atlas Config (settings.json)", Some("Font family, opacity %, custom themes, and keybindings"), edit_settings_btn, false))
-                    .child(setting_row("Atlas Environment Profile (profile.json)", Some("Detected shells, WSL distros, and dev/AI CLI tool paths (%APPDATA%\\AtlasTerminal)"), edit_profile_json_btn, false))
+                    .child(setting_row("Atlas Environment Profile (profile.json)", Some("Hand-added entries are preserved automatically across rescans (%APPDATA%\\AtlasTerminal)"), edit_profile_json_btn, false))
+                    .child(setting_row("Import from Windows Terminal", Some("Parse visible profiles from Windows Terminal settings.json into custom_profiles"), import_wt_btn_updates, false))
                     .child(setting_row("PowerShell Profile ($PROFILE)", Some("Custom prompt name, Oh-My-Posh / Starship prompt, startup script"), edit_profile_btn, false));
                 if let Some(btn) = edit_fastfetch_btn {
                     config_card = config_card.child(setting_row("Fastfetch Config (config.jsonc)", Some("Logo image, system specs, modules, and inline layout"), btn, false));
@@ -4178,7 +4249,10 @@ impl AtlasView {
                 ("Split Window Gaps", "Window & Splits", SettingsTab::Window, "Spacing between split terminal panes"),
                 ("Default Code Editor", "Window & Splits", SettingsTab::Window, "Application launched on Ctrl+Click file paths"),
                 ("Default Shell", "General", SettingsTab::General, "PowerShell, WSL, or CMD startup profile"),
-                ("Per-Profile Startup Directory", "General", SettingsTab::General, "Independent startup folder per shell, WSL distro, or tool profile (no shared folder)"),
+                ("Per-Profile Startup Directory", "General", SettingsTab::General, "Independent startup folder per shell, WSL distro, or imported profile"),
+                ("Import from Windows Terminal", "General", SettingsTab::General, "Import visible profiles from Windows Terminal settings.json"),
+                ("Inline Ghost Suggestions", "General", SettingsTab::General, "Enable or disable inline directory predictions (off inside WSL/SSH)"),
+                ("Accept Ghost Text with Tab", "General", SettingsTab::General, "Let Tab accept ghost suggestions or forward directly to shell completion"),
                 ("Startup Fastfetch Banner", "General", SettingsTab::General, "Hardware specs card automatically displayed on startup"),
                 ("Confirm Process Exit", "General", SettingsTab::General, "Warn before closing tabs running foreground processes"),
                 ("Notify on Long Commands", "General", SettingsTab::General, "Trigger notification island when a background task finishes"),
@@ -4255,7 +4329,7 @@ impl AtlasView {
                         .justify_between()
                         .p(px(16.0))
                         .rounded(px(8.0))
-                        .bg(theme.elevated_bg)
+                        .bg(card_bg)
                         .border_1()
                         .border_color(theme.elevated_border)
                         .cursor_pointer()

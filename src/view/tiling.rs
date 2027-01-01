@@ -932,8 +932,23 @@ impl AtlasView {
             };
 
 
-        // Compute ghost autocomplete suggestion for active pane
+        // Compute ghost autocomplete suggestion for active pane (Windows local shells only).
         let ghost_text = if pane_ix == tab.active_pane {
+            let is_local_windows_shell = matches!(
+                pane.profile,
+                crate::session::Profile::PowerShell
+                    | crate::session::Profile::Pwsh
+                    | crate::session::Profile::Cmd
+            );
+            let ghost_allowed = self.app_settings.ghost_suggestions
+                && is_local_windows_shell
+                && !pane.is_wsl_or_remote_child
+                && pane.running_cmd.is_none();
+
+            if !ghost_allowed {
+                *self.active_ghost_suggestion.borrow_mut() = None;
+                None
+            } else {
             let session = pane.session.borrow();
             let is_alt_screen = session.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
             let show_cursor = session.term.mode().contains(alacritty_terminal::term::TermMode::SHOW_CURSOR);
@@ -966,6 +981,7 @@ impl AtlasView {
             } else {
                 *self.active_ghost_suggestion.borrow_mut() = None;
                 None
+            }
             }
         } else {
             None

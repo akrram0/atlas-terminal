@@ -115,7 +115,7 @@ impl AtlasView {
                     .gap(px(14.0))
                     .p(px(20.0))
                     .rounded(px(12.0))
-                    .bg(theme.elevated_bg)
+                    .bg(self.elevated_surface(theme, 0.55))
                     .border_1()
                     .border_color(theme.elevated_border)
                     .shadow_lg()

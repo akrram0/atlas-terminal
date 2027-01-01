@@ -80,6 +80,7 @@ Get the latest stable release for Windows (x64):
 | `Alt+T` | Cycle Theme Preset |
 | `Ctrl+Shift+L` | Toggle Dark / Light Theme Mode |
 | `F11` | Toggle Borderless Fullscreen |
+| `Ctrl+Shift+Home` / `Ctrl+Shift+End` | Scroll to Top / Bottom (`Shift+Home`/`Shift+End` remain free for shell line selection) |
 | `Ctrl+Shift+1` … `5` | Quick Launch PowerShell / WSL / CMD / Git Bash / OpenCode |
 
 ---
@@ -98,6 +99,8 @@ Atlas Terminal can be customized through the graphical **Settings page (`Ctrl+,`
 - **Per-Profile Startup Directory**: In **Settings → General → Per-Profile Startup Directory**, select a specific shell, WSL distro, or CLI profile and choose **Home**, **Current Dir**, or **Custom Folder**. Each profile stores its own `profile_start_directories` entry—changing PowerShell never changes CMD, another WSL distro, or WSL itself. For WSL, **Home** starts in the Linux user's `$HOME` (via a login shell, not Windows `%USERPROFILE%`), while **Custom Folder** accepts Linux paths (such as `~/projects` or `/home/user/code`) or a Windows folder converted to its `/mnt/...` path. Settings apply to new tabs, shell restart, and clean startup; explicit CLI folder arguments and **Restore Session** still take precedence. Split panes continue to inherit the active pane's directory.
 - **Typography**: Set custom monospace font family, font size, line height, and cursor shape (Beam, Block, Underline).
 - **Appearance**: Acrylic glass blur, background opacity (0.0 to 1.0), and tab bar position (`top`, `sidebar`, `borderless`).
+- **Shell Input & Ghost Suggestions**: **Inline Ghost Suggestions** can be toggled in Settings → General, and **Accept Ghost Text with Tab** is off by default so `Tab` always reaches your shell's real completion (`Right Arrow` / `End` still accept). Predictions are disabled automatically inside WSL and SSH sessions.
+- **Profiles, Windows Terminal Import & `profile.json`**: In **Settings → General → Import from Windows Terminal**, visible profiles from Windows Terminal's `settings.json` can be imported into Atlas. Hand-added entries in `%APPDATA%\AtlasTerminal\profile.json` (shells, tools, WSL distros, or `custom_profiles`) are preserved automatically across environment rescans and menu verification; entries created by discovery are refreshed or pruned when tools are uninstalled.
 - **Scrollbar**: Set scrollbar visibility mode (`always`, `auto`, `hidden`).
 - **Default Editor**: Configures which editor is launched for `Ctrl+Click` file jumps (`code`, `zed`, `cursor`, etc.).
 

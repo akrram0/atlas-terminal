@@ -72,7 +72,7 @@ impl AtlasView {
         }
     }
 
-    /// Resolve the independent startup directory for a specific Profile.
+    /// Resolve the independent startup directory for a specific `Profile`.
     pub(crate) fn resolve_launch_for_profile(
         &self,
         profile: &Profile,
@@ -91,9 +91,21 @@ impl AtlasView {
             })
             .unwrap_or((None, None));
 
-        let setting = self
-            .app_settings
-            .profile_start_directory_for_key(&profile.to_serialized_id());
+        let key = profile.to_serialized_id();
+        let setting = if self.app_settings.profile_start_directories.contains_key(&key) {
+            self.app_settings.profile_start_directory_for_key(&key)
+        } else if let Profile::Custom(cp) = profile {
+            if let Some(ref sd) = cp.starting_directory {
+                crate::config::ProfileStartDirectory {
+                    mode: "custom".to_string(),
+                    custom_directory: sd.clone(),
+                }
+            } else {
+                crate::config::ProfileStartDirectory::default()
+            }
+        } else {
+            self.app_settings.profile_start_directory_for_key(&key)
+        };
         crate::workspace::resolve_profile_launch(
             &setting,
             crate::workspace::is_wsl_profile(profile),
@@ -165,6 +177,7 @@ impl AtlasView {
                         cmd_start: None,
                         running_cmd: None,
                         running_icon: None,
+                        is_wsl_or_remote_child: false,
                     }],
                     active_pane: 0,
                     axis: SplitAxis::Columns,
@@ -360,6 +373,7 @@ impl AtlasView {
                         pane.branch = None;
                         pane.title = profile_title(&profile);
                         pane.exited = false;
+                        pane.is_wsl_or_remote_child = false;
                     }
                 }
                 Self::watch(epoch, session, rx, cx);
@@ -423,6 +437,7 @@ impl AtlasView {
                         cmd_start: None,
                         running_cmd: None,
                         running_icon: None,
+                        is_wsl_or_remote_child: false,
                     });
                     tab.tile_tree.split(target_pane, new_pane_ix, axis);
                     tab.active_pane = new_pane_ix;
@@ -768,6 +783,46 @@ impl AtlasView {
         }).detach();
     }
 
+    pub fn import_windows_terminal_profiles(&mut self, cx: &mut Context<Self>) {
+        match self.user_profile.import_windows_terminal_profiles() {
+            Ok((count, imported, path)) => {
+                // Seed per-profile startup dirs only when the user hasn't configured them yet.
+                let mut settings_changed = false;
+                for cp in &imported {
+                    if let Some(ref sd) = cp.starting_directory {
+                        let key = format!("custom:{}", cp.id);
+                        if !self.app_settings.profile_start_directories.contains_key(&key) {
+                            self.app_settings.set_profile_start_directory_for_key(
+                                &key,
+                                crate::config::ProfileStartDirectory {
+                                    mode: "custom".to_string(),
+                                    custom_directory: sd.clone(),
+                                },
+                            );
+                            settings_changed = true;
+                        }
+                    }
+                }
+                if settings_changed {
+                    self.sync_and_save_settings();
+                }
+                self.show_update_toast(
+                    format!("Imported {count} profile(s) from Windows Terminal"),
+                    true,
+                    cx,
+                );
+                crate::log_line(&format!(
+                    "imported {count} Windows Terminal profile(s) from {}",
+                    path.display()
+                ));
+            }
+            Err(err) => {
+                self.show_update_toast(err, false, cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn cycle_sidebar_mode(&mut self, cx: &mut Context<Self>) {
         if self.app_settings.tab_bar_position != "sidebar" {
             self.app_settings.tab_bar_position = "sidebar".to_string();
@@ -919,7 +974,7 @@ impl AtlasView {
                     .gap(px(12.0))
                     .p(px(16.0))
                     .rounded(px(12.0))
-                    .bg(theme.elevated_bg)
+                    .bg(self.elevated_surface(theme, 0.55))
                     .border_1()
                     .border_color(theme.elevated_border)
                     .shadow_lg()
@@ -1040,9 +1095,27 @@ impl AtlasView {
             for saved_pane in saved_tab.panes {
                 let epoch = self.next_epoch;
                 self.next_epoch += 1;
-                let profile = Profile::from_name(&saved_pane.profile);
-                let cwd = crate::workspace::sanitize_working_dir(saved_pane.cwd)
-                    .or_else(|| crate::workspace::resolve_start_directory("current", "", None));
+                let profile = if let Some(cid) = saved_pane.profile.strip_prefix("custom:") {
+                    self.user_profile
+                        .custom_profiles
+                        .iter()
+                        .find(|c| c.id.eq_ignore_ascii_case(cid))
+                        .cloned()
+                        .map(Profile::Custom)
+                        .unwrap_or(Profile::PowerShell)
+                } else {
+                    Profile::from_name(&saved_pane.profile)
+                };
+                let is_wsl = crate::workspace::is_wsl_profile(&profile);
+                let cwd = if is_wsl {
+                    saved_pane.cwd.filter(|p| {
+                        let s = p.to_string_lossy();
+                        s.starts_with('/') || s == "~" || s.starts_with("~/") || p.is_dir()
+                    })
+                } else {
+                    crate::workspace::sanitize_working_dir(saved_pane.cwd)
+                        .or_else(|| crate::workspace::resolve_start_directory("current", "", None))
+                };
 
                 match Session::spawn(
                     init_cols,
@@ -1054,7 +1127,11 @@ impl AtlasView {
                 ) {
                     Ok((session, rx)) => {
                         let session = Rc::new(RefCell::new(session));
-                        let live_cwd = session.borrow().pid.and_then(crate::cwd::process_cwd).or(cwd);
+                        let live_cwd = if is_wsl {
+                            cwd
+                        } else {
+                            session.borrow().pid.and_then(crate::cwd::process_cwd).or(cwd)
+                        };
                         restored_panes.push(Pane {
                             epoch,
                             profile: profile.clone(),
@@ -1071,6 +1148,7 @@ impl AtlasView {
                             cmd_start: None,
                             running_cmd: None,
                             running_icon: None,
+                            is_wsl_or_remote_child: false,
                         });
                         Self::watch(epoch, session, rx, cx);
                     }
@@ -1416,7 +1494,7 @@ impl AtlasView {
             .flex()
             .flex_row()
             .items_center()
-            .bg(theme.elevated_bg)
+            .bg(self.elevated_surface(theme, 0.55))
             .border_1()
             .border_color(theme.elevated_border)
             .rounded(px(8.0))

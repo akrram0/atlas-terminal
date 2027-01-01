@@ -90,6 +90,8 @@ pub struct Pane {
     pub running_cmd: Option<String>,
     /// Brand icon of the currently running foreground command.
     pub running_icon: Option<&'static str>,
+    /// True when the shell has an active WSL or SSH child process (skips Windows ghost text).
+    pub is_wsl_or_remote_child: bool,
 }
 
 pub struct Tab {
@@ -176,7 +178,7 @@ pub fn expand_custom_directory_path(raw: &str) -> PathBuf {
     PathBuf::from(cleaned)
 }
 
-/// Resolve a custom directory setting to an existing, usable directory.
+/// Resolve a custom directory setting to an existing, usable Windows directory.
 pub fn custom_working_dir(raw: &str) -> Option<PathBuf> {
     if clean_custom_directory_input(raw).is_empty() {
         return None;
@@ -571,6 +573,29 @@ pub fn session_icon(title: &str, profile: &Profile) -> &'static str {
         icons::GIT
     } else if matches!(profile, Profile::PowerShell | Profile::Pwsh) {
         icons::POWERSHELL
+    } else if let Profile::Custom(cp) = profile {
+        let icon = cp.icon.as_str();
+        if icon.contains("powershell") {
+            icons::POWERSHELL
+        } else if icon.contains("cmd") {
+            icons::CMD
+        } else if icon.contains("git") {
+            icons::GIT
+        } else if icon.contains("ubuntu") {
+            icons::UBUNTU
+        } else if icon.contains("arch") {
+            icons::ARCH
+        } else if icon.contains("debian") {
+            icons::DEBIAN
+        } else if icon.contains("kali") {
+            icons::KALI
+        } else if icon.contains("fedora") {
+            icons::FEDORA
+        } else if icon.contains("alpine") {
+            icons::ALPINE
+        } else {
+            icons::TERMINAL
+        }
     } else if lower.contains("ubuntu") {
         icons::UBUNTU
     } else if lower.contains("arch") {
@@ -611,6 +636,7 @@ pub fn profile_title(profile: &Profile) -> String {
         Profile::Claude => "Claude Code".to_string(),
         Profile::Antigravity => "Antigravity".to_string(),
         Profile::CustomTool { name, .. } => name.clone(),
+        Profile::Custom(cp) => cp.title.clone(),
     }
 }
 
@@ -916,5 +942,29 @@ mod tests {
         motion.is_settled = true;
         let p_end = motion.current_pos();
         assert_eq!(p_end, (0.0, 6.0));
+    }
+
+    #[test]
+    fn test_wsl_and_custom_start_dir_resolution() {
+        use crate::config::ProfileStartDirectory;
+        assert_eq!(clean_custom_directory_input(r#"  "C:\Atlas"  "#), r"C:\Atlas");
+        assert_eq!(
+            wsl_custom_cd(r"~/projects\atlas").as_deref(),
+            Some("~/projects/atlas")
+        );
+        assert_eq!(wsl_custom_cd(r"C:\").as_deref(), Some("/mnt/c/"));
+        assert_eq!(wsl_custom_cd(r"C:\definitely_missing_xyz_12345"), None);
+
+        let home_setting = ProfileStartDirectory::default();
+        let wsl_home = resolve_profile_launch(
+            &home_setting,
+            true,
+            Some(PathBuf::from(r"C:\Users\Someone")),
+            Some("/mnt/c/".to_string()),
+        );
+        assert_eq!(wsl_home.wsl_cd, Some(crate::session::WslStartDir::Home));
+        let win_home = resolve_profile_launch(&home_setting, false, None, None);
+        assert_eq!(win_home.wsl_cd, None);
+        assert_eq!(win_home.cwd, home_dir());
     }
 }
